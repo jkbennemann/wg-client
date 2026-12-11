@@ -24,3 +24,4 @@ DerivedData/
 *.p8
 *.provisionprofile
 notary*.json
+.claude/

@@ -163,16 +163,76 @@ Switching directly from one active tunnel to another performs a **make-before-br
 handover**: the incoming tunnel is fully brought up on its own interface while the
 outgoing one keeps carrying traffic, then routing and DNS are flipped over in one
 step and the old tunnel is retired. This shrinks the connectivity gap to a routing
-change (milliseconds). Note that existing TCP connections still reset on a switch —
-the two tunnels have different source addresses and servers, so established sessions
-cannot be carried across; this is inherent to switching between distinct tunnels and
-is true of the official client as well.
+change (milliseconds). Established connections cannot be carried across — the two
+tunnels have different servers and usually different addresses — so as the old tunnel
+is retired the helper resets every TCP connection still bound to its addresses: apps
+see the connection drop at once and reconnect through the new tunnel instead of hanging
+until their own timeout (see [Stale connections](#stale-connections)). The same happens
+on disconnect, when the active tunnel is deleted, on a switch to or from OpenVPN, and
+when a tunnel process exits unexpectedly.
 
 Supported config options: `PrivateKey`, `Address`, `DNS` (servers and search
 domains), `MTU`, `ListenPort`, `PublicKey`, `PresharedKey`, `AllowedIPs`,
 `Endpoint`, `PersistentKeepalive`. `PreUp`/`PostUp`/`PreDown`/`PostDown`
 scripts are deliberately **not** executed (the helper runs as root) and are
 ignored with a warning.
+
+## Stale connections
+
+A TCP connection keeps the local address it was opened with. Once a tunnel is gone, the
+connections opened through it still carry its address, and macOS does not tell the app:
+every packet fails inside the kernel with "can't assign requested address", which TCP
+treats as a temporary error and retries quietly. An idle connection, such as a WebSocket
+waiting for the server, notices nothing at all. Apps hang until their own timeout, often
+10–30 s (a video call freezes, a chat app shows stale state).
+
+So whenever a tunnel goes away (disconnect, switch, delete, crash), the helper resets the
+TCP connections still bound to that tunnel's interface addresses, right after its
+interface is gone:
+
+- It reads the kernel's TCP connection list (`net.inet.tcp.pcblist64`), which includes
+  each connection's sequence numbers, and picks the connections whose local address is
+  exactly one of the tunnel's addresses. Listening sockets and connections in TIME_WAIT
+  are left alone, and so are connections bound to any other address.
+- For each one it builds the reset the server would send (from the server's address and
+  port, with the exact sequence number the Mac expects next; a connection still waiting
+  for the server's answer to its SYN gets a reset acknowledging that SYN) and feeds it to
+  the network stack through the loopback interface (`/dev/bpf` on `lo0`).
+- The stack only accepts packets for addresses the Mac has. The tunnel's address left
+  with its interface, so for the few milliseconds of the reset it is added to `lo0` and
+  then removed again.
+- When the next tunnel has the same address (switching between two tunnels that share
+  it), the address is already there, on the new tunnel's interface, and only connections
+  opened before the switch are reset. IPv4 accepts the reset arriving on `lo0` for it as
+  it is. IPv6 does not: macOS drops packets for an address on a tunnel interface that
+  arrive on any other interface (`net.inet6.ip6.check_interface`). So an IPv6 address is
+  also added to `lo0` for that moment, next to the new tunnel's copy, which stays in
+  place, and the `lo0` copy is removed again.
+- It reads the connection list again to check, and tries once more with fresh sequence
+  numbers for anything still open, within a fixed time limit, so teardown never waits
+  long. A raw IPv4 socket is used as a fallback only while the address is on `lo0` alone:
+  with the address on a tunnel interface it would send the packet into the tunnel.
+
+When there was something to reset, the helper log says so in one line, such as
+`Reset 14 connections bound to 10.254.0.3, fd00::3 (4 ms)`, or lists the connections it
+could not reset. UDP needs none of this: sends from a vanished address fail at once, and
+the helper also announces the network change, so Chromium-based apps drop their pooled
+connections on their own.
+
+What has been checked, with `scripts/dev/stale-reset-lab.sh` on macOS 27.2 (test
+addresses on `lo0` and on utun interfaces the lab creates, not real tunnels): without the
+reset, idle and writing connections on a vanished address hang (IPv4 and IPv6); with it,
+idle, writing and still-connecting connections fail within a millisecond of the injected
+reset, for IPv4 and IPv6, once the address is gone; and for IPv4 also while the address
+sits on another utun. The IPv6 same-address case (the `lo0` copy next to the new
+tunnel's) and a run against real tunnels through the installed helper are not verified
+yet.
+
+For development, `scripts/dev/stale-reset-lab.sh` (runs as root via sudo, touches only
+test addresses) checks each part of this on the local kernel, and
+`scripts/dev/stale-connection-test.py <tunnel> [--switch-to <tunnel>]` (no sudo) measures
+how fast real connections through an installed helper fail on disconnect or switch, then
+restores the tunnel that was active before.
 
 ## OpenVPN
 
@@ -318,6 +378,10 @@ reaper thread) — and more under the daemon's scheduling — versus ~2-3ms for
 also runs at the `Interactive` launchd scheduling tier so connect/disconnect isn't
 subject to background QoS throttling.
 
+Each teardown also reads the kernel's TCP connection list once to find connections to
+reset (see [Stale connections](#stale-connections)); when there are some on an address
+that is gone, two short `ifconfig` calls add and remove it on `lo0`.
+
 The helper logs a per-phase timing breakdown for every activation to
 `/var/log/wg-client-helper.log` (look for the `↳` lines), so remaining
 latency can be attributed precisely.
@@ -328,10 +392,12 @@ list optimistically before the helper round-trip completes.
 
 ## Known limitations
 
-- After switching tunnels or disconnecting, connections opened through the
-  previous tunnel keep its now-gone address and hang until the app times them
-  out (typically 10–30 s for WebSockets and Node apps). Chromium-based apps drop
-  their pooled HTTP connections right away, since the helper announces each change.
+- Connections left on a tunnel's address are reset when the tunnel goes away (see
+  [Stale connections](#stale-connections)) by injecting packets on `lo0`. If a content
+  filter or other network extension drops those, the log lists the connections still
+  open, and they hang until the app times them out (often 10–30 s).
+- When openvpn reconnects on its own and gets a different address, connections on the
+  old address are not reset; they hang until the app times them out.
 - No on-demand activation.
 - OpenVPN: **Block Traffic Outside the Tunnel** only applies to WireGuard tunnels.
   Split DNS (`dns server … resolve-domains`) is applied as ordinary DNS: the

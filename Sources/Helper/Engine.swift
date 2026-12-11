@@ -23,6 +23,10 @@ final class Engine {
         /// nil in state written by helpers before OpenVPN support: WireGuard.
         var kind: TunnelKind?
         var openvpn: OpenVPNSession?
+        /// WireGuard: the interface addresses ("10.254.0.3/32"), whose TCP connections are
+        /// reset when the tunnel goes. nil in state from older helpers; OpenVPN's are in
+        /// `openvpn.addresses`.
+        var addresses: [String]?
 
         var tunnelKind: TunnelKind { kind ?? .wireguard }
     }
@@ -78,6 +82,7 @@ final class Engine {
     /// Called at startup: if a previous helper instance left state behind and the
     /// wireguard-go process is gone, undo its DNS/route changes.
     func reconcileOnStartup() {
+        StaleConnections.removeLeftoverAliases()
         guard let state = activeState else {
             // Rules left by a helper that died mid-teardown would block the physical network.
             PacketFilter.clear()
@@ -149,6 +154,9 @@ final class Engine {
             // old tunnel. The connectivity gap is just the route-table flip.
             log("Handover: \(current.name) (\(current.iface)) → \(name) (\(iface))")
             NetworkSetup.installNetworkRoutes(networkArgs, replaceExisting: true)
+            // Connections opened from here on use the new tunnel. Only older ones are stale,
+            // which matters when both tunnels have the same address.
+            let staleUpTo = StaleConnections.generation()
             lastStamp = phase("cut routes over to \(iface)", since: lastStamp)
 
             if !config.interface.dns.isEmpty {
@@ -163,7 +171,11 @@ final class Engine {
             // re-assert the new tunnel's routes and endpoint pins afterwards so
             // nothing is left pointing at the interface that just disappeared (and
             // so a shared endpoint pin removed with the old tunnel is restored).
+            let retiredAddresses = tunnelAddresses(current, interfaceAlive: true)
             terminateProcess(pid: current.pid)
+            // The old tunnel's connections now leave through the new one with a source address
+            // its server won't take, or none at all; reset them so apps reconnect at once.
+            StaleConnections.reset(addresses: retiredAddresses, createdUpTo: staleUpTo)
             NetworkSetup.removeHostRoutes(current.hostRoutes)
             NetworkSetup.installNetworkRoutes(networkArgs, replaceExisting: false)
             NetworkSetup.installHostRoutes(pins)
@@ -196,7 +208,8 @@ final class Engine {
             dnsBackup: dnsBackup,
             dns: config.interface.dns,
             bypass: bypass,
-            kind: .wireguard
+            kind: .wireguard,
+            addresses: config.interface.addresses
         )
         save(state)
         child = process
@@ -404,6 +417,18 @@ final class Engine {
         if let dns = OpenVPN.readDNS() {
             state.dns = dns
         }
+    }
+
+    /// The addresses whose TCP connections die with `state`'s tunnel: those recorded for it,
+    /// plus whatever is on its interface while its process still holds it (state from older
+    /// helpers records none for WireGuard, and openvpn may have reconnected with others).
+    private func tunnelAddresses(_ state: ActiveState, interfaceAlive: Bool) -> [String] {
+        var addresses = (state.addresses ?? []) + (state.openvpn?.addresses ?? [])
+        // Only while the process lives is the utun name still its own.
+        if interfaceAlive, kill(state.pid, 0) == 0 {
+            addresses += StaleConnections.addresses(onInterface: state.iface)
+        }
+        return addresses
     }
 
     private func terminateProcess(pid: Int32, grace: TimeInterval = 2) {
@@ -628,9 +653,14 @@ final class Engine {
         var bypass = state.bypass ?? BypassState()
         bypass.scopedDefaults = NetworkSetup.refreshScopedDefaults(bypass.scopedDefaults, desired: [])
         clearBypassRules(&bypass)
+        let addresses = tunnelAddresses(state, interfaceAlive: killProcess)
         if killProcess {
             terminateProcess(pid: state.pid, grace: state.tunnelKind == .openvpn ? 6 : 2)
         }
+        // Only once the interface is gone: nothing can reach these connections any more, so
+        // the sequence numbers the reset is built from stay put, and the routes that would
+        // carry an app's immediate reconnect back into the tunnel are gone with it.
+        StaleConnections.reset(addresses: addresses)
         if state.tunnelKind == .openvpn {
             OpenVPN.removeFiles()
         }

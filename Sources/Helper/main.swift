@@ -18,6 +18,12 @@ if OpenVPN.isHookInvocation {
     exit(OpenVPN.runHook())
 }
 
+// Development aid for scripts/dev/stale-reset-lab.sh: resets the TCP connections bound to the
+// given addresses as a teardown would, then exits. Touches nothing of the running helper.
+if CommandLine.arguments.count > 1, CommandLine.arguments[1] == "--reset-connections" {
+    exit(StaleConnections.runCommandLine(Array(CommandLine.arguments.dropFirst(2))))
+}
+
 // Before this run logs anything, so no startup line can land between the trim's read
 // and its truncate; later trims run on a timer.
 trimLog()
