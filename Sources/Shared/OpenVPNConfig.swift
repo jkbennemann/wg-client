@@ -47,6 +47,10 @@ public struct OpenVPNConfig {
     /// Routes set by the config itself (CIDR where possible); servers usually push more.
     public private(set) var routes: [String] = []
     public private(set) var redirectGateway = false
+    /// Host names and addresses openvpn connects to directly: every `remote`, and proxies.
+    public private(set) var connectHosts: [String] = []
+    /// `remote-random-hostname`: openvpn puts a random label in front of names it resolves.
+    public private(set) var randomizesHostnames = false
     public private(set) var dns: [String] = []
     public private(set) var warnings: [String] = []
 
@@ -332,10 +336,14 @@ public struct OpenVPNConfig {
             guard args.count <= 2 else {
                 throw ConfigError("Proxy credentials for “\(name)” are not supported (\(line))")
             }
+            if let host = args.first, !connectHosts.contains(host) { connectHosts.append(host) }
         case "remote":
             guard let host = args.first else { throw ConfigError("“remote” without a server (\(line))") }
             remotes.append(Remote(host: host, port: args.count > 1 ? Int(args[1]) : nil,
                                   proto: args.count > 2 ? args[2] : nil))
+            if !connectHosts.contains(host) { connectHosts.append(host) }
+        case "remote-random-hostname":
+            randomizesHostnames = true
         case "proto":
             proto = args.first
         case "port", "rport":
@@ -493,43 +501,108 @@ public struct OpenVPNConfig {
     /// are answered from the stored config. That way the copy openvpn reads holds no
     /// password, and a `static-challenge` works with embedded credentials too (openvpn
     /// itself would ask for the response on the console then).
-    public func runtimeConfig() throws -> String {
-        var lines = ["# Written by WG Client from a validated .ovpn; do not edit."]
-        var authLine: [String]?
+    ///
+    /// `resolvedHosts` maps host names (of `connectHosts`) to their addresses: each
+    /// `remote` naming one is written once per address (a `<connection>` block once per
+    /// address of its remote), a proxy with its first address, so openvpn never has to
+    /// look a server up itself. Addresses of the wrong family for a `proto` ending in 4 or
+    /// 6 are left out; a remote left with none keeps its name.
+    public func runtimeConfig(resolvedHosts: [String: [String]] = [:]) throws -> String {
+        // `proto` outside <connection> blocks; the parsed `proto` may be a block's.
+        var topProto: String?
+        for case let .option("proto", args) in items { topProto = args.first }
+        var writer = Writer(resolved: resolvedHosts, topProto: topProto)
         switch auth {
-        case .usernameOnly?: authLine = ["auth-user-pass", "username-only"]
-        case .some: authLine = ["auth-user-pass"]
+        case .usernameOnly?: writer.authLine = ["auth-user-pass", "username-only"]
+        case .some: writer.authLine = ["auth-user-pass"]
         case nil: break
         }
-        try Self.serialize(items, into: &lines, authLine: &authLine)
-        return lines.joined(separator: "\n") + "\n"
+        try writer.write(items)
+        return writer.lines.joined(separator: "\n") + "\n"
     }
 
-    /// `authLine` is written in place of the first `auth-user-pass` option or block and
-    /// set to nil; later ones are left out.
-    private static func serialize(_ items: [Item], into lines: inout [String], authLine: inout [String]?) throws {
-        for item in items {
-            switch item {
-            case .option("auth-user-pass", _), .block("auth-user-pass", _):
-                if let line = authLine {
-                    lines.append(line.joined(separator: " "))
-                    authLine = nil
+    private struct Writer {
+        var lines = ["# Written by WG Client from a validated .ovpn; do not edit."]
+        let resolved: [String: [String]]
+        let topProto: String?
+        /// Written in place of the first `auth-user-pass` option or block, then set to nil;
+        /// later ones are left out.
+        var authLine: [String]?
+
+        init(resolved: [String: [String]], topProto: String?) {
+            self.resolved = resolved
+            self.topProto = topProto
+        }
+
+        mutating func write(_ items: [Item], blockProto: String? = nil, pinned: [String: String] = [:]) throws {
+            for item in items {
+                switch item {
+                case .option("auth-user-pass", _), .block("auth-user-pass", _):
+                    if let line = authLine {
+                        lines.append(line.joined(separator: " "))
+                        authLine = nil
+                    }
+                case let .option("remote", args):
+                    let host = args[0]
+                    if let address = pinned[host] {
+                        try option("remote", [address] + args.dropFirst())
+                        continue
+                    }
+                    let addresses = self.addresses(for: host, proto: args.count > 2 ? args[2] : blockProto ?? topProto)
+                    if addresses.isEmpty {
+                        try option("remote", args)
+                    }
+                    for address in addresses {
+                        try option("remote", [address] + args.dropFirst())
+                    }
+                case let .option(name, args) where name == "http-proxy" || name == "socks-proxy":
+                    if let host = args.first, let address = resolved[host]?.first {
+                        try option(name, [address] + args.dropFirst())
+                    } else {
+                        try option(name, args)
+                    }
+                case let .option(name, args):
+                    try option(name, args)
+                case let .block(name, content):
+                    lines.append("<\(name)>")
+                    lines.append(contentsOf: content)
+                    lines.append("</\(name)>")
+                case let .connection(inner):
+                    // A block holds one remote: repeated for each of its addresses.
+                    var proto = blockProto ?? topProto
+                    var remote: [String]?
+                    for case let .option(name, args) in inner {
+                        if name == "proto" { proto = args.first }
+                        if name == "remote", remote == nil { remote = args }
+                    }
+                    var addresses: [String] = []
+                    if let remote {
+                        addresses = self.addresses(for: remote[0], proto: remote.count > 2 ? remote[2] : proto)
+                    }
+                    for pin in addresses.isEmpty ? [nil] : addresses.map(Optional.some) {
+                        lines.append("<connection>")
+                        try write(inner, blockProto: proto, pinned: pin.map { [remote![0]: $0] } ?? [:])
+                        lines.append("</connection>")
+                    }
                 }
-            case let .option(name, args):
-                let line = ([name] + args).map(quote).joined(separator: " ")
-                guard line.utf8.count <= maxLineLength else {
-                    throw ConfigError("The “\(name)” line is too long for openvpn (\(line.utf8.count) characters)")
-                }
-                lines.append(line)
-            case let .block(name, content):
-                lines.append("<\(name)>")
-                lines.append(contentsOf: content)
-                lines.append("</\(name)>")
-            case let .connection(inner):
-                lines.append("<connection>")
-                try serialize(inner, into: &lines, authLine: &authLine)
-                lines.append("</connection>")
             }
+        }
+
+        private func addresses(for host: String, proto: String?) -> [String] {
+            let all = resolved[host] ?? []
+            switch proto?.lowercased().prefix(4) {
+            case "udp4"?, "tcp4"?: return all.filter { !$0.contains(":") }
+            case "udp6"?, "tcp6"?: return all.filter { $0.contains(":") }
+            default: return all
+            }
+        }
+
+        private mutating func option(_ name: String, _ args: [String]) throws {
+            let line = ([name] + args).map(OpenVPNConfig.quote).joined(separator: " ")
+            guard line.utf8.count <= OpenVPNConfig.maxLineLength else {
+                throw ConfigError("The “\(name)” line is too long for openvpn (\(line.utf8.count) characters)")
+            }
+            lines.append(line)
         }
     }
 

@@ -156,6 +156,21 @@ final class OpenVPNE2ETests: XCTestCase {
         XCTAssertEqual(reported, .needs(CredentialRequest(username: true, password: true)))
     }
 
+    func testServerNamesAreWrittenAsAddresses() throws {
+        // What "Block Traffic Outside the Tunnel" relies on: openvpn gets the server as the
+        // address the helper looked up and connects there, the address the rules let through.
+        let ovpn = config(server: "localhost", extra: "proto udp4\nauth-user-pass")
+        let up = try connect(ovpn, given: TunnelCredentials(username: "alice", password: #"correct "horse" \ battery"#))
+        let runtime = try String(contentsOfFile: up.runDir + "/openvpn.conf", encoding: .utf8)
+        XCTAssertTrue(runtime.contains("\nremote 127.0.0.1 \(port)\n"))
+        XCTAssertFalse(runtime.contains("localhost"))
+        let routeUp = try String(contentsOfFile: up.runDir + "/route-up.env", encoding: .utf8)
+        XCTAssertTrue(routeUp.contains("trusted_ip=127.0.0.1"))
+        // Only what openvpn was given (udp4: no ::1 for localhost).
+        XCTAssertEqual(OpenVPN.endpoints(runtime: try OpenVPNConfig.parse(runtime), connectedTo: "127.0.0.1"),
+                       ["127.0.0.1"])
+    }
+
     func testPushedSplitDNSReachesTheHook() throws {
         // The test server pushes `dns server 1 … resolve-domains`; what openvpn's dns-up hook
         // gets must come out as split DNS.
@@ -183,7 +198,7 @@ final class OpenVPNE2ETests: XCTestCase {
         let runDir: String
     }
 
-    private func config(key: String = "client.key", extra: String) -> String {
+    private func config(key: String = "client.key", server: String = "127.0.0.1", extra: String) -> String {
         func pem(_ file: String) -> String {
             (try? String(contentsOfFile: dir + "/" + file, encoding: .utf8))?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -192,7 +207,7 @@ final class OpenVPNE2ETests: XCTestCase {
         client
         dev tun
         proto udp
-        remote 127.0.0.1 \(port)
+        remote \(server) \(port)
         nobind
         remote-cert-tls server
         verify-x509-name e2e-server name
@@ -230,7 +245,9 @@ final class OpenVPNE2ETests: XCTestCase {
         let runDir = dir + "/r-" + UUID().uuidString.prefix(8)
         try FileManager.default.createDirectory(atPath: runDir, withIntermediateDirectories: true)
         let configPath = runDir + "/openvpn.conf"
-        try parsed.runtimeConfig().write(toFile: configPath, atomically: true, encoding: .utf8)
+        // Servers written as looked-up addresses, as the helper does.
+        try parsed.runtimeConfig(resolvedHosts: OpenVPN.resolveHosts(parsed))
+            .write(toFile: configPath, atomically: true, encoding: .utf8)
         // The hook records each call's environment, as the helper's hook does in JSON.
         let hook = runDir + "/hook.sh"
         try "#!/bin/sh\nenv > \"\(runDir)/$script_type.env\"\n".write(toFile: hook, atomically: true, encoding: .utf8)

@@ -154,7 +154,8 @@ users an admin prompt.
    opened before connecting, and sockets bound to Wi-Fi/Ethernet. On, the helper
    rejects it with pf (TCP reset, UDP port-unreachable) so apps reconnect through
    the tunnel within seconds; the local subnet, multicast, DHCP and the endpoint
-   stay reachable. Off, those connections keep running outside the tunnel until
+   stay reachable. This applies to OpenVPN tunnels too, when the server takes over
+   the default route (`redirect-gateway`, IPv4 and/or IPv6); see [OpenVPN](#openvpn). Off, those connections keep running outside the tunnel until
    they close. Either way the helper adds a default route scoped to the physical
    interface: without it, macOS drops such packets as unroutable and apps hang for
    20–30 s after connecting.
@@ -288,6 +289,20 @@ sends only lookups in those domains to the VPN's server, everything else stays w
 your network's resolvers, and the pushed search domains are added to your network's.
 Of several `dns server` entries the first macOS can use as plain DNS is taken (not DNS
 over TLS/HTTPS, required DNSSEC or a port other than 53).
+
+**Servers are looked up when connecting.** The helper resolves every `remote` (and
+proxy) host name before starting openvpn and gives it the addresses instead (all of a
+name's addresses, in order, or one `<connection>` block per address; `udp4`/`tcp6`
+and the like keep only their family). With **Block Traffic Outside the Tunnel** on and
+a server that takes over the default route, exactly those addresses, plus the one
+openvpn is connected to, stay reachable outside the tunnel, so openvpn can reconnect
+(after a network change or `ping-restart`) to any of its servers without needing DNS,
+which the rules block on the physical network. The same holds with the setting off,
+where openvpn's own lookups of a server during a reconnect would otherwise go into the
+tunnel that is down. A server whose address changes is picked up on the next connect;
+`remote-random` now picks among addresses, and `remote-random-hostname` is applied
+once, when connecting. A tunnel connected by an older helper is left without rules
+until it is reconnected.
 Connecting waits up to 20 s for the server; the log (**View Log**) has OpenVPN's
 own output. A switch from or to an OpenVPN tunnel stops the old tunnel first
 instead of handing over.
@@ -426,8 +441,7 @@ list optimistically before the helper round-trip completes.
 - When openvpn reconnects on its own and gets a different address, connections on the
   old address are not reset; they hang until the app times them out.
 - No on-demand activation.
-- OpenVPN: **Block Traffic Outside the Tunnel** only applies to WireGuard tunnels.
-  Only one `dns server` entry is used, so a server that sends different domains to
-  different DNS servers gets the first usable one for its domains. Smart cards and
-  hardware tokens (PKCS#11), `management-external-key` and proxy credentials are not
-  supported, and passwords are limited to 127 characters (OpenVPN's own limit).
+- OpenVPN: only one `dns server` entry is used, so a server that sends different
+  domains to different DNS servers gets the first usable one for its domains. Smart
+  cards and hardware tokens (PKCS#11), `management-external-key` and proxy credentials
+  are not supported, and passwords are limited to 127 characters (OpenVPN's own limit).

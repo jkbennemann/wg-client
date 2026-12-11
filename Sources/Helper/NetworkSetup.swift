@@ -96,12 +96,41 @@ enum NetworkSetup {
     }
 
     /// The physical default route of each family, as the scoped default it calls for.
-    static func physicalDefaults(families: Set<String>) -> [ScopedDefault] {
+    /// `fallbackGateways`: the gateway per family from before a tunnel replaced the default
+    /// route itself (openvpn's `redirect-gateway` without `def1`), when the default route
+    /// now leads into a tunnel.
+    static func physicalDefaults(families: Set<String>, fallbackGateways: [String: String] = [:]) -> [ScopedDefault] {
         ["inet", "inet6"].filter(families.contains).compactMap { family in
-            guard let route = defaultRoute(v6: family == "inet6"), let iface = route.iface,
-                  !iface.hasPrefix("utun") else { return nil }
+            physicalDefault(family: family, defaultRoute: defaultRoute(v6: family == "inet6"),
+                            fallbackGateway: fallbackGateways[family],
+                            interfaceTo: { routeInterface(family: family, to: $0) })
+        }
+    }
+
+    /// The choice behind `physicalDefaults`, apart from the route lookups.
+    static func physicalDefault(family: String, defaultRoute: (gateway: String, iface: String?)?,
+                                fallbackGateway: String?,
+                                interfaceTo: (String) -> String?) -> ScopedDefault? {
+        if let route = defaultRoute, let iface = route.iface, !iface.hasPrefix("utun") {
             return ScopedDefault(family: family, iface: iface, gateway: route.gateway)
         }
+        guard let gateway = fallbackGateway, let iface = interfaceTo(gateway), !iface.hasPrefix("utun") else {
+            return nil
+        }
+        return ScopedDefault(family: family, iface: iface, gateway: gateway)
+    }
+
+    /// The interface the route to `address` leaves on.
+    private static func routeInterface(family: String, to address: String) -> String? {
+        guard let result = try? Shell.run("/sbin/route", ["-n", "get", "-\(family)", address]),
+              result.status == 0 else { return nil }
+        for line in result.stdout.components(separatedBy: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("interface:") {
+                return trimmed.dropFirst("interface:".count).trimmingCharacters(in: .whitespaces)
+            }
+        }
+        return nil
     }
 
     /// Brings the scoped defaults this helper owns in line with `desired` and returns the

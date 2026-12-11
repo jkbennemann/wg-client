@@ -41,6 +41,12 @@ final class Engine {
         var server: String?
         var redirectGateway: Bool
         var connectedSince: Double
+        /// The server addresses openvpn may connect to (it was given only these), let
+        /// through by the bypass rules. nil from older helpers, whose openvpn may look its
+        /// server up by name: no rules for those.
+        var endpoints: [String]?
+        /// The physical default gateways before openvpn took over (see `OpenVPN.Connection`).
+        var netGateways: [String: String]?
     }
 
     /// The scoped default routes and pf rules managed by `enforceBypassPolicy`.
@@ -370,7 +376,14 @@ final class Engine {
         }
 
         OpenVPN.removeFiles()
-        let runtimeConfig = try config.runtimeConfig()
+        // Numeric servers, so openvpn needs no DNS to reconnect (see OpenVPN.resolveHosts).
+        let resolved = OpenVPN.resolveHosts(config)
+        for host in config.connectHosts where resolved[host] != [host] {
+            if let addresses = resolved[host] { log("  \(host): " + addresses.joined(separator: ", ")) }
+        }
+        let lookedUp = phase("look up servers", since: overallStart)
+        let runtimeConfig = try config.runtimeConfig(resolvedHosts: resolved)
+        let runtime = try OpenVPNConfig.parse(runtimeConfig)
         guard FileManager.default.createFile(atPath: OpenVPN.configPath, contents: Data(runtimeConfig.utf8),
                                              attributes: [.posixPermissions: 0o600]) else {
             throw HelperError("Could not write the OpenVPN config to \(OpenVPN.configPath)")
@@ -389,7 +402,7 @@ final class Engine {
             OpenVPN.removeFiles()
             throw HelperError("Could not start openvpn: \(error.localizedDescription)")
         }
-        var lastStamp = phase("spawn openvpn", since: overallStart)
+        var lastStamp = phase("spawn openvpn", since: lookedUp)
 
         let server = config.remotes.first?.host ?? "the server"
         let management = OpenVPNManagement(socketPath: OpenVPN.managementPath, credentials: credentials,
@@ -441,7 +454,7 @@ final class Engine {
         }
         if dnsSettings != nil { _ = phase("apply DNS", since: lastStamp) }
 
-        let state = ActiveState(
+        var state = ActiveState(
             name: name,
             pid: process.processIdentifier,
             iface: connection.iface,
@@ -453,9 +466,18 @@ final class Engine {
             kind: .openvpn,
             openvpn: OpenVPNSession(addresses: connection.addresses, server: connection.server,
                                     redirectGateway: connection.redirectGateway,
-                                    connectedSince: Date().timeIntervalSince1970),
+                                    connectedSince: Date().timeIntervalSince1970,
+                                    endpoints: OpenVPN.endpoints(runtime: runtime,
+                                                                 connectedTo: connection.serverAddress),
+                                    netGateways: connection.netGateways),
             splitDNS: splitDNS
         )
+        // Only now that the tunnel owns the default route, as for WireGuard.
+        if connection.redirectGateway {
+            let stamp = DispatchTime.now()
+            enforceOpenVPNBypass(&state)
+            _ = phase("route connections opened before connecting", since: stamp)
+        }
         save(state)
         child = process
         watchForExit(pid: process.processIdentifier)
@@ -529,6 +551,14 @@ final class Engine {
             state.openvpn?.addresses = connection.addresses
             state.openvpn?.server = connection.server
             state.openvpn?.redirectGateway = connection.redirectGateway
+            if !connection.netGateways.isEmpty { state.openvpn?.netGateways = connection.netGateways }
+            // Connected to an address it was not given (a name it could not be given as
+            // an address): still the server, so let it through from now on.
+            if let address = connection.serverAddress, var endpoints = state.openvpn?.endpoints,
+               !endpoints.contains(address) {
+                endpoints.append(address)
+                state.openvpn?.endpoints = endpoints
+            }
         }
         if let settings = OpenVPN.readDNS() {
             refreshOpenVPNDNS(&state, settings)
@@ -598,6 +628,7 @@ final class Engine {
                 log("Network: \(network)")
                 lastNetwork = network
             }
+            enforceOpenVPNBypass(&state)
             reapplyDNS(&state)
             save(state)
             return
@@ -655,8 +686,12 @@ final class Engine {
     /// Applies a changed `HelperSettings.blockOutsideTunnel` to the active tunnel, if any.
     func applySettings() {
         lock.lock(); defer { lock.unlock() }
-        // Blocking bypass traffic needs the endpoint pins only WireGuard tunnels have.
-        guard var state = activeState, state.tunnelKind == .wireguard, kill(state.pid, 0) == 0 else { return }
+        guard var state = activeState, kill(state.pid, 0) == 0 else { return }
+        if state.tunnelKind == .openvpn {
+            enforceOpenVPNBypass(&state)
+            save(state)
+            return
+        }
         var bypass = state.bypass ?? BypassState()
         enforceBypassPolicy(&bypass, families: NetworkSetup.fullTunnelFamilies(networks: state.networks),
                             endpoints: state.hostRoutes.map(\.dest))
@@ -670,8 +705,9 @@ final class Engine {
     /// pf rejects it on the physical interface so apps reconnect through the tunnel at
     /// once, otherwise it carries on outside the tunnel until it closes. If the rules can't
     /// be loaded no route is added either: that traffic then stalls, but never leaks.
-    private func enforceBypassPolicy(_ bypass: inout BypassState, families: Set<String>, endpoints: [String]) {
-        let defaults = NetworkSetup.physicalDefaults(families: families)
+    private func enforceBypassPolicy(_ bypass: inout BypassState, families: Set<String>, endpoints: [String],
+                                     fallbackGateways: [String: String] = [:]) {
+        let defaults = NetworkSetup.physicalDefaults(families: families, fallbackGateways: fallbackGateways)
         var routed = defaults
         if HelperSettings.blockOutsideTunnel, !defaults.isEmpty {
             let rules = PacketFilter.bypassRules(defaults: defaults, endpoints: endpoints)
@@ -703,6 +739,21 @@ final class Engine {
             log("Route for connections opened before connecting: " + (summary.isEmpty ? "none" : summary.joined(separator: ", ")))
         }
         bypass.scopedDefaults = owned
+    }
+
+    /// The bypass policy for an OpenVPN tunnel that takes over the default route
+    /// (`redirect-gateway`): the servers' addresses are the endpoints let through. openvpn
+    /// keeps its own route to the server, so there are no pins to maintain.
+    private func enforceOpenVPNBypass(_ state: inout ActiveState) {
+        guard let endpoints = state.openvpn?.endpoints else {
+            // Started by an older helper: its openvpn may look the server up by name, which
+            // the rules would block. Applies from the next connect.
+            return
+        }
+        var bypass = state.bypass ?? BypassState()
+        enforceBypassPolicy(&bypass, families: NetworkSetup.fullTunnelFamilies(networks: state.networks),
+                            endpoints: endpoints, fallbackGateways: state.openvpn?.netGateways ?? [:])
+        state.bypass = bypass
     }
 
     private func clearBypassRules(_ bypass: inout BypassState) {

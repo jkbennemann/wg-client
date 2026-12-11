@@ -104,7 +104,7 @@ enum OpenVPN {
     private static let routeUpKeys: Set<String> = [
         "dev", "ifconfig_local", "ifconfig_netmask", "ifconfig_remote", "ifconfig_ipv6_local",
         "ifconfig_ipv6_netbits", "redirect_gateway", "trusted_ip", "trusted_ip6", "trusted_port",
-        "route_vpn_gateway",
+        "route_vpn_gateway", "route_redirect_gateway_ipv6", "route_net_gateway", "net_gateway_ipv6",
     ]
 
     private static func keepRouteUpKey(_ key: String) -> Bool {
@@ -141,16 +141,26 @@ enum OpenVPN {
 
     // MARK: - Reading what the hooks wrote
 
-    struct Connection {
+    struct Connection: Equatable {
         var iface: String
         var addresses: [String]
         var networks: [String]
         var redirectGateway: Bool
         var server: String?
+        /// The address openvpn is connected to (`trusted_ip`/`trusted_ip6`).
+        var serverAddress: String?
+        /// The physical default gateways openvpn saw before taking over ("inet"/"inet6"):
+        /// without `def1` it replaces the default route, and this is how to find the network.
+        var netGateways: [String: String] = [:]
     }
 
     static func readConnection() -> Connection? {
-        guard let vars = read(routeUpPath), let dev = vars["dev"], dev.hasPrefix("utun") || dev.hasPrefix("tun") else {
+        read(routeUpPath).flatMap(connection)
+    }
+
+    /// The tunnel as openvpn's route-up hook describes it.
+    static func connection(from vars: [String: String]) -> Connection? {
+        guard let dev = vars["dev"], dev.hasPrefix("utun") || dev.hasPrefix("tun") else {
             return nil
         }
         var addresses: [String] = []
@@ -167,24 +177,106 @@ enum OpenVPN {
         }
 
         var networks: [String] = []
-        let redirect = (vars["redirect_gateway"].flatMap { Int($0) } ?? 0) != 0
-        if redirect { networks.append("0.0.0.0/0") }
+        // IPv4: redirect_gateway says whether openvpn redirected (def1 /1 routes or a new
+        // default). IPv6 has no such flag: `redirect-gateway ipv6` shows as
+        // route_redirect_gateway_ipv6 and four routes covering all routable IPv6 space,
+        // added only with an IPv6 tunnel address (init.c).
+        let redirect4 = (vars["redirect_gateway"].flatMap { Int($0) } ?? 0) != 0
+        let redirect6 = (vars["route_redirect_gateway_ipv6"].flatMap { Int($0) } ?? 0) != 0
+            && vars["ifconfig_ipv6_local"] != nil
+        if redirect4 { networks.append("0.0.0.0/0") }
+        if redirect6 { networks.append("::/0") }
         for index in 1... {
             guard let network = vars["route_network_\(index)"] else { break }
             networks.append(OpenVPNConfig.cidr(network: network, netmask: vars["route_netmask_\(index)"]))
         }
         for index in 1... {
             guard let network = vars["route_ipv6_network_\(index)"] else { break }
+            if redirect6, ipv6RedirectRoutes.contains(network) { continue }
             networks.append(network)
         }
 
         var server: String?
-        if let ip = vars["trusted_ip"] ?? vars["trusted_ip6"] {
+        let serverAddress = vars["trusted_ip"] ?? vars["trusted_ip6"]
+        if let ip = serverAddress {
             let host = ip.contains(":") ? "[\(ip)]" : ip
             server = host + (vars["trusted_port"].map { ":\($0)" } ?? "")
         }
-        return Connection(iface: dev, addresses: addresses, networks: networks, redirectGateway: redirect,
-                          server: server)
+        var netGateways: [String: String] = [:]
+        if let gateway = vars["route_net_gateway"], isIPAddress(gateway) { netGateways["inet"] = gateway }
+        if let gateway = vars["net_gateway_ipv6"], isIPAddress(gateway) { netGateways["inet6"] = gateway }
+        return Connection(iface: dev, addresses: addresses, networks: networks,
+                          redirectGateway: redirect4 || redirect6, server: server,
+                          serverAddress: serverAddress, netGateways: netGateways)
+    }
+
+    /// What `redirect-gateway ipv6` routes into the tunnel instead of a default route.
+    static let ipv6RedirectRoutes: Set<String> = ["::/3", "2000::/4", "3000::/4", "fc00::/7"]
+
+    // MARK: - Servers
+
+    /// Looks up every host the config makes openvpn connect to (remotes, proxies), before
+    /// the tunnel takes over the network's DNS, for `OpenVPNConfig.runtimeConfig(resolvedHosts:)`.
+    ///
+    /// openvpn then only ever connects to these addresses, so it needs no DNS to reconnect:
+    /// with "Block Traffic Outside the Tunnel" lookups on the physical network are blocked,
+    /// and during a reconnect the routes (persist-tun) and the DNS overlay still point into
+    /// the tunnel that is down, so its own lookups of the server would fail either way. A
+    /// server whose address changes is picked up on the next connect. Hosts that do not
+    /// resolve now are left to openvpn.
+    static func resolveHosts(_ config: OpenVPNConfig) -> [String: [String]] {
+        var resolved: [String: [String]] = [:]
+        for host in config.connectHosts {
+            // As openvpn would with remote-random-hostname: a random label in front, for
+            // servers spread over a wildcard DNS name.
+            let name = config.randomizesHostnames && !isIPAddress(host) ? randomLabel() + "." + host : host
+            let addresses = lookUp(name)
+            if addresses.isEmpty {
+                log("Warning: could not look up \(host); OpenVPN will try itself")
+            } else {
+                resolved[host] = addresses
+            }
+        }
+        return resolved
+    }
+
+    /// The addresses traffic to the VPN server may leave the physical network for: every
+    /// address in the config openvpn was given (`runtime`, as written with the looked-up
+    /// addresses), and the one it is connected to. A server left as a name is covered once
+    /// openvpn connects to it.
+    static func endpoints(runtime: OpenVPNConfig, connectedTo server: String?) -> [String] {
+        var endpoints: [String] = []
+        for address in runtime.connectHosts.filter(isIPAddress) + [server].compactMap({ $0 })
+            where !endpoints.contains(address) {
+            endpoints.append(address)
+        }
+        return endpoints
+    }
+
+    /// Numeric addresses for `name`, each once, of the families this Mac has addresses in
+    /// (AI_ADDRCONFIG), at most 8.
+    static func lookUp(_ name: String) -> [String] {
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_DGRAM
+        hints.ai_flags = AI_ADDRCONFIG
+        var result: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(name, nil, &hints, &result) == 0, let first = result else { return [] }
+        defer { freeaddrinfo(result) }
+        var addresses: [String] = []
+        for entry in sequence(first: first, next: { $0.pointee.ai_next }) {
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            guard getnameinfo(entry.pointee.ai_addr, entry.pointee.ai_addrlen, &host, socklen_t(host.count),
+                              nil, 0, NI_NUMERICHOST) == 0 else { continue }
+            let address = String(cString: host)
+            if !addresses.contains(address) { addresses.append(address) }
+            if addresses.count == 8 { break }
+        }
+        return addresses
+    }
+
+    private static func randomLabel() -> String {
+        (0..<6).map { _ in String(format: "%02x", UInt8.random(in: 0...255)) }.joined()
     }
 
     /// DNS openvpn was given, as its dns-up hook reported it.
