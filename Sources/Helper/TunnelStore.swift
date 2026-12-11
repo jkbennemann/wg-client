@@ -38,7 +38,7 @@ enum TunnelStore {
 
     private static func path(for name: String, kind: TunnelKind) throws -> String {
         guard TunnelConfig.isValidName(name) else {
-            throw HelperError("Invalid tunnel name: \(name)")
+            throw HelperError("Invalid tunnel name: \(name)", permanent: true)
         }
         return configDir + "/" + name + "." + kind.fileExtension
     }
@@ -53,7 +53,7 @@ enum TunnelStore {
     static func read(name: String) throws -> (config: String, kind: TunnelKind) {
         guard let kind = kind(of: name),
               let text = try? String(contentsOfFile: try path(for: name, kind: kind), encoding: .utf8) else {
-            throw HelperError("Tunnel \(name) not found")
+            throw HelperError("Tunnel \(name) not found", permanent: true)
         }
         return (text, kind)
     }

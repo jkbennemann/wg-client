@@ -17,6 +17,8 @@ final class AppState: ObservableObject {
     @Published var activeStatus: TunnelStatus?
     /// Helper setting; on by default, so assume so until the helper says otherwise.
     @Published var blockOutsideTunnel: Bool = true
+    /// Automatic connection; nil from helpers without it.
+    @Published var autoConnect: AutoConnectInfo?
 
     /// Set the instant the user triggers activate/deactivate so the UI reflects the
     /// in-progress state immediately instead of waiting for the helper round-trip.
@@ -48,6 +50,7 @@ final class TunnelController {
             var networks: [String] = []
             var status: TunnelStatus?
             var blockOutsideTunnel: Bool?
+            var autoConnect: AutoConnectInfo?
 
             if let hello = try? HelperClient.hello() {
                 if hello.version != IPC.protocolVersion || hello.build != IPC.build {
@@ -59,6 +62,7 @@ final class TunnelController {
                         active = listResponse.activeTunnel
                         networks = listResponse.activeNetworks ?? []
                         blockOutsideTunnel = listResponse.blockOutsideTunnel
+                        autoConnect = listResponse.autoConnect
                     }
                     if active != nil, let statusResponse = try? HelperClient.status() {
                         status = statusResponse.status
@@ -73,6 +77,7 @@ final class TunnelController {
                 self.state.activeNetworks = networks
                 self.state.activeStatus = status
                 if let blockOutsideTunnel { self.state.blockOutsideTunnel = blockOutsideTunnel }
+                self.state.autoConnect = autoConnect
                 completion?()
             }
         }
@@ -129,6 +134,62 @@ final class TunnelController {
         // Optimistic, like delete/rename: the refresh after the call reconciles.
         state.blockOutsideTunnel = enabled
         performInBackground { try HelperClient.setBlockOutsideTunnel(enabled) }
+    }
+
+    /// Turns "Connect automatically" on for `name` (off for whichever tunnel had it) or off.
+    func setAutoConnect(_ name: String, enabled: Bool) {
+        // Optimistic, like the other settings: the refresh after the call reconciles.
+        for index in state.tunnels.indices {
+            if state.tunnels[index].name == name {
+                state.tunnels[index].connectsAutomatically = enabled
+            } else if enabled {
+                state.tunnels[index].connectsAutomatically = false
+            }
+        }
+        autoConnectRequest { try HelperClient.setAutoConnect(name, enabled: enabled) }
+    }
+
+    func resumeAutoConnect() {
+        autoConnectRequest { try HelperClient.resumeAutoConnect() }
+    }
+
+    func pauseAutoConnect() {
+        autoConnectRequest { try HelperClient.pauseAutoConnect() }
+    }
+
+    func trustCurrentNetwork() {
+        autoConnectRequest { try HelperClient.trustNetwork() }
+    }
+
+    func untrustNetwork(id: String) {
+        state.autoConnect?.trustedNetworks.removeAll { $0.id == id }
+        autoConnectRequest { try HelperClient.untrustNetwork(id: id) }
+    }
+
+    func renameTrustedNetwork(id: String, label: String) {
+        if let index = state.autoConnect?.trustedNetworks.firstIndex(where: { $0.id == id }) {
+            state.autoConnect?.trustedNetworks[index].label = label
+        }
+        autoConnectRequest { try HelperClient.renameTrustedNetwork(id: id, label: label) }
+    }
+
+    /// Runs a request that answers with the automatic-connection state, shows it at once,
+    /// then refreshes everything (the active tunnel may change right after).
+    private func autoConnectRequest(_ work: @escaping () throws -> AutoConnectInfo?) {
+        queue.async {
+            var errorMessage: String?
+            var info: AutoConnectInfo?
+            do {
+                info = try work()
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+            DispatchQueue.main.async {
+                if let info { self.state.autoConnect = info }
+                if let errorMessage { self.onError?(errorMessage) }
+                self.refresh()
+            }
+        }
     }
 
     func toggle(_ name: String) {

@@ -7,6 +7,22 @@ import Shared
 /// tears everything down again.
 /// Exactly one tunnel is active at a time — activating a tunnel switches away from the
 /// previous one.
+
+/// Lets a request stop an automatic activation that is under way. The activation checks it
+/// where it waits (for wireguard-go's interface, for openvpn to connect) and then throws
+/// `ActivationCancelled`, after stopping what it started.
+final class ActivationCancel {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    func cancel() { lock.withLock { cancelled = true } }
+    var isCancelled: Bool { lock.withLock { cancelled } }
+}
+
+struct ActivationCancelled: LocalizedError {
+    var errorDescription: String? { "The connection was cancelled." }
+}
+
 final class Engine {
     struct ActiveState: Codable {
         var name: String
@@ -31,8 +47,13 @@ final class Engine {
         /// (`dns` then holds only search domains). Re-applied after network changes and
         /// removed on teardown; nil without split DNS and in state from older helpers.
         var splitDNS: SupplementalDNS.Resolver?
+        /// Brought up by the helper on its own (`AutoConnect`), not by the user. Such a tunnel
+        /// is taken down again on a trusted network; one the user connected is left alone.
+        /// nil (by hand) in state from older helpers.
+        var automatic: Bool?
 
         var tunnelKind: TunnelKind { kind ?? .wireguard }
+        var startedAutomatically: Bool { automatic ?? false }
     }
 
     /// What openvpn reported when it connected, for the status view.
@@ -47,6 +68,9 @@ final class Engine {
         var endpoints: [String]?
         /// The physical default gateways before openvpn took over (see `OpenVPN.Connection`).
         var netGateways: [String: String]?
+        /// What the control channel negotiated, as last reported (see `OpenVPNManagement.controlChannel`);
+        /// kept here so it survives a restart of the helper. nil from older helpers.
+        var controlChannel: ControlChannelInfo?
     }
 
     /// The scoped default routes and pf rules managed by `enforceBypassPolicy`.
@@ -65,9 +89,21 @@ final class Engine {
     private var exitWatch: DispatchSourceProcess?
     /// The active OpenVPN tunnel's management connection, which answers openvpn's questions
     /// for credentials while it runs.
-    private var management: OpenVPNManagement?
+    private var management: OpenVPNManagement? {
+        get { managementLock.withLock { managementValue } }
+        set { managementLock.withLock { managementValue = newValue } }
+    }
+    private var managementValue: OpenVPNManagement?
+    /// Guards `management` alone: `status()` reads it without the engine lock, which an
+    /// activation may hold for many seconds.
+    private let managementLock = NSLock()
     /// The network the last reconcile saw, so each change is logged once.
     private var lastNetwork: String?
+    /// Called when the active tunnel went down without being asked to (its process exited,
+    /// or openvpn needed credentials the helper does not have), with the state it had, a
+    /// sentence on why, and whether retrying can help. Called with the engine lock held:
+    /// it must not call back into the engine synchronously.
+    var onTunnelDropped: ((_ state: ActiveState, _ reason: String, _ permanent: Bool) -> Void)?
 
     /// The helper binary itself; openvpn runs it as its hook.
     private lazy var helperPath: String = {
@@ -122,9 +158,21 @@ final class Engine {
 
     /// Brings up the stored tunnel `name`, switching away from the active one if any.
     /// `credentials`: what the user entered for an OpenVPN tunnel that asks for them.
-    func activate(name: String, credentials: TunnelCredentials? = nil) throws {
-        let (configText, kind) = try TunnelStore.read(name: name)
+    /// `automatic`: the helper does this on its own (see `ActiveState.automatic`).
+    /// `onlyIf`: checked with the active state once the engine lock is held; when it says no,
+    /// nothing happens and this returns false. How an automatic activation makes sure that
+    /// nothing the user did meanwhile is undone.
+    /// `cancel`: lets a user's request stop it while it waits (see `ActivationCancel`).
+    /// `onActivated`: called with the time it came up, still under the lock, so it is
+    /// recorded before anything that happens to the new tunnel (its process exiting) can be.
+    @discardableResult
+    func activate(name: String, credentials: TunnelCredentials? = nil, automatic: Bool = false,
+                  cancel: ActivationCancel? = nil, onlyIf: ((ActiveState?) -> Bool)? = nil,
+                  onActivated: ((Date) -> Void)? = nil) throws -> Bool {
         lock.lock(); defer { lock.unlock() }
+        if let onlyIf, !onlyIf(activeState) { return false }
+        // Read under the lock: a delete or rename (also under it) is never half seen.
+        let (configText, kind) = try TunnelStore.read(name: name)
 
         // Whatever still has to be entered is asked for before the active tunnel is touched.
         var openvpn: (config: OpenVPNConfig, credentials: TunnelCredentials)?
@@ -140,14 +188,17 @@ final class Engine {
             cleanup(current, killProcess: true)
         }
         switch kind {
-        case .wireguard: try upWireGuard(name: name, configText: configText)
+        case .wireguard: try upWireGuard(name: name, configText: configText, automatic: automatic, cancel: cancel)
         case .openvpn:
-            guard let openvpn else { return }
-            try upOpenVPN(name: name, config: openvpn.config, credentials: openvpn.credentials)
+            guard let openvpn else { return false }
+            try upOpenVPN(name: name, config: openvpn.config, credentials: openvpn.credentials, automatic: automatic,
+                          cancel: cancel)
         }
+        onActivated?(Date())
+        return true
     }
 
-    private func upWireGuard(name: String, configText: String) throws {
+    private func upWireGuard(name: String, configText: String, automatic: Bool, cancel: ActivationCancel?) throws {
         let overallStart = DispatchTime.now()
         let config = try TunnelConfig.parse(configText)
         let current = activeState
@@ -158,7 +209,7 @@ final class Engine {
         // any) is untouched and keeps carrying traffic throughout. This is the only
         // step allowed to throw: if it fails, the old tunnel is never disturbed and its
         // own cleanup runs inside bringUpInterface.
-        let (process, iface, pins) = try bringUpInterface(config: config, start: overallStart) { pins in
+        let (process, iface, pins) = try bringUpInterface(config: config, start: overallStart, cancel: cancel) { pins in
             // The old tunnel's rules only let its own endpoints through; the pins are about
             // to send the new tunnel's handshake out the physical network.
             guard let current, bypass.pfRules != nil else { return }
@@ -237,7 +288,8 @@ final class Engine {
             dns: config.interface.dns,
             bypass: bypass,
             kind: .wireguard,
-            addresses: config.interface.addresses
+            addresses: config.interface.addresses,
+            automatic: automatic ? true : nil
         )
         save(state)
         child = process
@@ -252,11 +304,13 @@ final class Engine {
     /// the interface up with its addresses, and pins the peer endpoints via the physical
     /// gateway. Does NOT install network routes, DNS, or persist state — so it never
     /// disturbs an already-active tunnel. Returns the process, interface, and pin routes.
-    private func bringUpInterface(config: TunnelConfig, start: DispatchTime,
+    /// Whatever fails or is cancelled after the spawn stops wireguard-go again (its utun goes
+    /// with it) before the error is thrown.
+    private func bringUpInterface(config: TunnelConfig, start: DispatchTime, cancel: ActivationCancel?,
                                   beforePinning: ([NetworkSetup.HostRoute]) -> Void) throws -> (Process, String, [NetworkSetup.HostRoute]) {
         let wgGoPath = helperDir + "/wireguard-go"
         guard FileManager.default.isExecutableFile(atPath: wgGoPath) else {
-            throw HelperError("wireguard-go not found at \(wgGoPath) — reinstall the helper")
+            throw HelperError("wireguard-go not found at \(wgGoPath) — reinstall the helper", permanent: true)
         }
 
         // Spawn first, then do CPU/network work (endpoint resolution) while wireguard-go
@@ -272,44 +326,55 @@ final class Engine {
         try process.run()
         var lastStamp = phase("spawn wireguard-go", since: start)
 
-        let resolvedEndpoints: [String?] = try config.peers.map { peer in
-            guard let endpoint = peer.endpoint else { return nil }
-            return try Endpoint.resolve(endpoint)
-        }
-        lastStamp = phase("resolve endpoints", since: lastStamp)
+        return try Self.afterSpawn(process, stop: { if $0.isRunning { self.terminateProcess(pid: $0.processIdentifier) } }) { process in
+            // Bounded: this runs under the engine lock, and a lookup that never answers must
+            // not hold every other request (and leave wireguard-go waiting) for long.
+            let resolvedEndpoints = try Endpoint.resolveAll(config.peers.map(\.endpoint),
+                                                            deadline: Endpoint.lookUpDeadline)
+            lastStamp = phase("resolve endpoints", since: lastStamp)
+            if cancel?.isCancelled == true { throw ActivationCancelled() }
 
-        // Wait for the utun + UAPI socket. Poll at 5ms so we proceed the moment it is
-        // ready (usually a few tens of ms), up to a 6s ceiling.
-        var iface: String?
-        for _ in 0..<1200 {
-            if let contents = try? String(contentsOfFile: Self.tunNameFile, encoding: .utf8) {
-                let name = contents.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !name.isEmpty, FileManager.default.fileExists(atPath: UAPI.socketPath(iface: name)) {
-                    iface = name
-                    break
+            // Wait for the utun + UAPI socket. Poll at 5ms so we proceed the moment it is
+            // ready (usually a few tens of ms), up to a 6s ceiling.
+            var iface: String?
+            for _ in 0..<1200 {
+                if let contents = try? String(contentsOfFile: Self.tunNameFile, encoding: .utf8) {
+                    let name = contents.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !name.isEmpty, FileManager.default.fileExists(atPath: UAPI.socketPath(iface: name)) {
+                        iface = name
+                        break
+                    }
                 }
+                if !process.isRunning || cancel?.isCancelled == true { break }
+                usleep(5_000)
             }
-            if !process.isRunning { break }
-            usleep(5_000)
-        }
-        guard let iface else {
-            if process.isRunning { process.terminate() }
-            throw HelperError("wireguard-go failed to start — check /var/log/wg-client-helper.log")
-        }
-        lastStamp = phase("await utun ready (\(iface))", since: lastStamp)
+            if cancel?.isCancelled == true { throw ActivationCancelled() }
+            guard let iface else {
+                throw HelperError("wireguard-go failed to start — check /var/log/wg-client-helper.log")
+            }
+            lastStamp = phase("await utun ready (\(iface))", since: lastStamp)
 
-        do {
             try UAPI.applyConfig(iface: iface, config: config, resolvedEndpoints: resolvedEndpoints)
             lastStamp = phase("apply UAPI config", since: lastStamp)
             try NetworkSetup.configureInterface(iface: iface, config: config)
             lastStamp = phase("configure interface", since: lastStamp)
+            if cancel?.isCancelled == true { throw ActivationCancelled() }
+            // Nothing below throws: the pins, once added, belong to a tunnel that comes up.
             let pins = NetworkSetup.endpointHostRoutes(config: config, resolvedEndpoints: resolvedEndpoints)
             beforePinning(pins)
             NetworkSetup.installHostRoutes(pins)
             _ = phase("pin endpoints", since: lastStamp)
             return (process, iface, pins)
+        }
+    }
+
+    /// Runs `body` with a process just started; if it throws, `stop` ends the process first,
+    /// so no failure after a spawn leaves the process (and what it created) behind.
+    static func afterSpawn<P, T>(_ process: P, stop: (P) -> Void, _ body: (P) throws -> T) throws -> T {
+        do {
+            return try body(process)
         } catch {
-            if process.isRunning { process.terminate() }
+            stop(process)
             throw error
         }
     }
@@ -347,7 +412,7 @@ final class Engine {
     /// management command line (see `CredentialLimits`).
     static func credentials(for config: OpenVPNConfig, given: TunnelCredentials?) throws -> TunnelCredentials {
         let credentials = merge(embedded: config.embeddedCredentials, given: given)
-        if let problem = credentials.problem { throw HelperError(problem) }
+        if let problem = credentials.problem { throw HelperError(problem, permanent: true) }
         let missing = config.credentialRequest.missing(given: credentials)
         guard missing.isEmpty else { throw CredentialsNeededError(missing) }
         return credentials
@@ -368,11 +433,12 @@ final class Engine {
     /// Spawns openvpn on the vetted config, answers its questions for credentials, and waits
     /// until its route-up hook reports the tunnel carrying traffic, then applies the DNS it
     /// was given.
-    private func upOpenVPN(name: String, config: OpenVPNConfig, credentials: TunnelCredentials) throws {
+    private func upOpenVPN(name: String, config: OpenVPNConfig, credentials: TunnelCredentials,
+                           automatic: Bool, cancel: ActivationCancel?) throws {
         let overallStart = DispatchTime.now()
         let binary = helperDir + "/openvpn"
         guard FileManager.default.isExecutableFile(atPath: binary) else {
-            throw HelperError("openvpn not found at \(binary) — reinstall the helper")
+            throw HelperError("openvpn not found at \(binary) — reinstall the helper", permanent: true)
         }
         let hook: String
         do {
@@ -382,7 +448,7 @@ final class Engine {
         }
         // openvpn splits the route-up command on whitespace.
         guard !hook.contains(where: \.isWhitespace) else {
-            throw HelperError("The helper's path contains spaces, which openvpn cannot call back into")
+            throw HelperError("The helper's path contains spaces, which openvpn cannot call back into", permanent: true)
         }
 
         OpenVPN.removeFiles()
@@ -392,6 +458,7 @@ final class Engine {
             if let addresses = resolved[host] { log("  \(host): " + addresses.joined(separator: ", ")) }
         }
         let lookedUp = phase("look up servers", since: overallStart)
+        if cancel?.isCancelled == true { throw ActivationCancelled() }
         let runtimeConfig = try config.runtimeConfig(resolvedHosts: resolved)
         let runtime = try OpenVPNConfig.parse(runtimeConfig)
         guard FileManager.default.createFile(atPath: OpenVPN.configPath, contents: Data(runtimeConfig.utf8),
@@ -419,15 +486,18 @@ final class Engine {
                                            usernameOnly: config.asksUsernameOnly)
         let connection: OpenVPN.Connection
         do {
-            try management.connect(deadline: Date().addingTimeInterval(5), isAlive: { process.isRunning })
+            try management.connect(deadline: Date().addingTimeInterval(5),
+                                   isAlive: { process.isRunning && cancel?.isCancelled != true })
             management.start()
             connection = try OpenVPN.awaitConnection(
                 process: process, management: management, timeout: OpenVPN.connectTimeout, server: server,
-                stop: { terminateProcess(pid: $0, grace: 6) }, connected: { OpenVPN.readConnection() })
+                stop: { terminateProcess(pid: $0, grace: 6) }, connected: { OpenVPN.readConnection() },
+                isCancelled: { cancel?.isCancelled == true })
         } catch {
             management.close()
             if process.isRunning { terminateProcess(pid: process.processIdentifier, grace: 6) }
             OpenVPN.removeFiles()
+            if cancel?.isCancelled == true { throw ActivationCancelled() }
             if let needed = error as? CredentialsNeededError {
                 log("\(name): \(needed.localizedDescription)")
                 throw Self.binding(needed, to: config)
@@ -483,8 +553,10 @@ final class Engine {
                                     connectedSince: Date().timeIntervalSince1970,
                                     endpoints: OpenVPN.endpoints(runtime: runtime,
                                                                  connectedTo: connection.serverAddress),
-                                    netGateways: connection.netGateways),
-            splitDNS: splitDNS
+                                    netGateways: connection.netGateways,
+                                    controlChannel: management.controlChannel),
+            splitDNS: splitDNS,
+            automatic: automatic ? true : nil
         )
         // Only now that the tunnel owns the default route, as for WireGuard.
         if connection.redirectGateway {
@@ -499,6 +571,10 @@ final class Engine {
         _ = phase("total activation", since: overallStart)
         log("Tunnel \(name) is up on \(connection.iface)"
             + (connection.addresses.isEmpty ? "" : " with \(connection.addresses.joined(separator: ", "))"))
+        if let channel = management.controlChannel {
+            log("Control channel: " + [channel.tlsVersion, channel.cipher, channel.keyAgreement.map { "key exchange \($0)" }]
+                .compactMap { $0 }.joined(separator: ", "))
+        }
     }
 
     /// Keeps `management` answering openvpn for the tunnel run by `pid`. Something it cannot
@@ -516,19 +592,25 @@ final class Engine {
     private func managementProblem(_ problem: OpenVPNManagement.Problem, pid: Int32) {
         lock.lock(); defer { lock.unlock() }
         guard let state = activeState, state.pid == pid else { return }
+        let reason: String
         switch problem {
         case .needs(let request):
+            reason = AutoConnect.failureMessage(CredentialsNeededError(request))
             log("OpenVPN for \(state.name) asks again for \(request.summary), which the helper no longer has "
                 + "(entered credentials are kept in memory only, and the helper was restarted since connecting). "
                 + "Disconnecting; connect again to enter them.")
         case .rejected, .challenge:
+            reason = AutoConnect.failureMessage(problem.error)
             log("\(state.name): \(problem.error.localizedDescription) Disconnecting; connect again to enter new credentials.")
         case .unsupported(let message):
+            reason = message
             log("\(state.name): \(message) Disconnecting.")
         }
         cleanup(state, killProcess: true)
         NetworkMonitor.announceChange()
         log("Tunnel \(state.name) is down")
+        // Each of these needs the user: retrying on its own would only fail the same way.
+        onTunnelDropped?(state, reason, true)
     }
 
     /// After a restart of the helper: takes over answering a running openvpn, with the
@@ -565,6 +647,7 @@ final class Engine {
             state.openvpn?.server = connection.server
             state.openvpn?.redirectGateway = connection.redirectGateway
             if !connection.netGateways.isEmpty { state.openvpn?.netGateways = connection.netGateways }
+            if let channel = management?.controlChannel { state.openvpn?.controlChannel = channel }
             // Connected to an address it was not given (a name it could not be given as
             // an address): still the server, so let it through from now on.
             if let address = connection.serverAddress, var endpoints = state.openvpn?.endpoints,
@@ -618,11 +701,38 @@ final class Engine {
         }
     }
 
-    func renameActive(from old: String, to new: String) {
+    /// The active tunnel counts as connected by hand from now on, unless it is `keeping`:
+    /// when automatic connection is turned off for it, or moved to another tunnel, it stays
+    /// up but is no longer the helper's to take down.
+    func releaseAutomatic(keeping: String?) {
         lock.lock(); defer { lock.unlock() }
+        guard var state = activeState, state.startedAutomatically, state.name != keeping else { return }
+        state.automatic = nil
+        save(state)
+    }
+
+    /// Renames a tunnel: `store` renames its config (and whatever else follows the name), then
+    /// the active state follows, all under the lock, so an activation never sees one renamed
+    /// without the other.
+    func renameTunnel(from old: String, to new: String, store: () throws -> Void) throws {
+        lock.lock(); defer { lock.unlock() }
+        try store()
         guard var state = activeState, state.name == old else { return }
         state.name = new
         save(state)
+    }
+
+    /// Deletes a tunnel: takes it down if it is active, then `store` removes its config, under
+    /// the lock, so an activation of it either finished first (and is taken down here) or
+    /// finds no config.
+    func deleteTunnel(name: String, store: () throws -> Void) throws {
+        lock.lock(); defer { lock.unlock() }
+        if let state = activeState, state.name == name {
+            cleanup(state, killProcess: true)
+            NetworkMonitor.announceChange()
+            log("Tunnel \(name) is down")
+        }
+        try store()
     }
 
     /// Re-asserts the active tunnel's endpoint pins and DNS against the network the Mac
@@ -801,6 +911,7 @@ final class Engine {
         log("\(program) for \(state.name) exited unexpectedly; removing its routes, DNS and firewall rules")
         cleanup(state, killProcess: false)
         NetworkMonitor.announceChange()
+        onTunnelDropped?(state, "The tunnel stopped unexpectedly (\(program) exited; the log has its last words).", false)
     }
 
     private func save(_ state: ActiveState) {
@@ -825,7 +936,9 @@ final class Engine {
         management = nil
     }
 
-    func down() throws {
+    /// Takes the active tunnel down; returns the state it had.
+    @discardableResult
+    func down() throws -> ActiveState {
         lock.lock(); defer { lock.unlock() }
         guard let state = activeState else {
             throw HelperError("No tunnel is active")
@@ -833,6 +946,18 @@ final class Engine {
         cleanup(state, killProcess: true)
         NetworkMonitor.announceChange()
         log("Tunnel \(state.name) is down")
+        return state
+    }
+
+    /// Takes down `name` if it is active and the helper brought it up, and `onlyIf` agrees
+    /// (checked under the lock); returns whether it did.
+    func downAutomatic(name: String, reason: String, onlyIf: () -> Bool) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard let state = activeState, state.name == name, state.startedAutomatically, onlyIf() else { return false }
+        cleanup(state, killProcess: true)
+        NetworkMonitor.announceChange()
+        log("Tunnel \(name) is down (\(reason))")
+        return true
     }
 
     func status() -> TunnelStatus? {
@@ -843,6 +968,7 @@ final class Engine {
             status.server = state.openvpn?.server
             status.redirectGateway = state.openvpn?.redirectGateway
             status.connectedSince = state.openvpn?.connectedSince
+            status.controlChannel = management?.controlChannel ?? state.openvpn?.controlChannel
             status.dns = (state.splitDNS?.servers ?? []) + (state.dns ?? [])
             status.dnsMatchDomains = state.splitDNS?.matchDomains
             if let traffic = OpenVPN.readTraffic() {

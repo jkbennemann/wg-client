@@ -2,7 +2,8 @@ import Foundation
 import Shared
 
 /// The helper's side of openvpn's management interface (doc/management-notes.txt in the
-/// OpenVPN sources), used for one thing: answering openvpn's questions for credentials.
+/// OpenVPN sources), used for answering openvpn's questions for credentials, and for
+/// reading what its control channel negotiated (`controlChannel`).
 ///
 /// openvpn runs with `--management <socket> unix --management-query-passwords`, the socket
 /// in the helper's root-only state directory, so it asks here instead of on a console
@@ -46,7 +47,7 @@ final class OpenVPNManagement {
             case .needs(let request), .rejected(let request), .challenge(let request):
                 return CredentialsNeededError(request)
             case .unsupported(let message):
-                return HelperError(message)
+                return HelperError(message, permanent: true)
             }
         }
     }
@@ -60,6 +61,7 @@ final class OpenVPNManagement {
     private var problemValue: Problem?
     private var problemHandler: ((Problem) -> Void)?
     private var fatalValue: String?
+    private var controlChannelValue: ControlChannelInfo?
     private let readerDone = DispatchSemaphore(value: 0)
 
     /// - Parameters:
@@ -90,6 +92,14 @@ final class OpenVPNManagement {
         return fatalValue
     }
 
+    /// What the control channel negotiated at the last TLS handshake (connect or
+    /// renegotiation) since this client attached; nil before one, or when openvpn's `verb`
+    /// is below 2 and it does not print it.
+    var controlChannel: ControlChannelInfo? {
+        lock.lock(); defer { lock.unlock() }
+        return controlChannelValue
+    }
+
     /// Calls `handler` on the reader thread for a problem; at once for one already reported.
     func onProblem(_ handler: @escaping (Problem) -> Void) {
         lock.lock()
@@ -112,7 +122,10 @@ final class OpenVPNManagement {
                 return
             }
             guard isAlive() else {
-                throw HelperError("OpenVPN stopped before its management interface came up. The log (View Log) shows why.")
+                // openvpn reads and checks all its options before it opens the management
+                // interface (openvpn.c): exiting first means it refused the config.
+                throw HelperError("OpenVPN refused the config before it started. The log (View Log) shows which option.",
+                                  permanent: true)
             }
             lastError = HelperError("no socket at \(socketPath)")
             usleep(5_000)
@@ -131,7 +144,15 @@ final class OpenVPNManagement {
         fd = socket
         lock.unlock()
         // Version 6: username-only questions. State changes tell when a login went through.
-        send(["version 6", "state on"])
+        // Log lines in real time: the only place openvpn says which key exchange its control
+        // channel negotiated (see `ControlChannelInfo`). A server cannot forge that line:
+        // every message openvpn logs starts with its own fixed text, and what a server sends
+        // cannot carry a line break into one, since control messages with CR, LF or other
+        // unprintable bytes are dropped (extract_command_buffer in ssl_pkt.c) and certificate
+        // names and usernames have them replaced (string_mod … CC_CRLF in ssl_verify*.c). Only
+        // lines with the ">LOG:" prefix count, which openvpn puts at the start of each
+        // message, and only real-time ones: history (`log all`) comes without it.
+        send(["version 6", "state on", "log on"])
     }
 
     /// Starts answering openvpn on a thread of its own.
@@ -204,6 +225,9 @@ final class OpenVPNManagement {
         let message = Message.parse(line)
         lock.lock()
         if case .fatal(let text) = message { fatalValue = Responder.sanitized(text) }
+        if case .log(let text) = message, let info = ControlChannelInfo.parse(logMessage: text) {
+            controlChannelValue = info
+        }
         let isClosed = closed
         let outcome = responder.respond(to: message)
         lock.unlock()
@@ -244,6 +268,8 @@ final class OpenVPNManagement {
         case verificationFailed(type: String, reason: String?)
         case state(String)
         case fatal(String)
+        /// `>LOG:<time>,<flags>,<message>` (real-time log, `log on`): the message.
+        case log(String)
         case hold
         case needOther(String)
         case error(String)
@@ -256,7 +282,8 @@ final class OpenVPNManagement {
             case let (.need(t1, w1, s1), .need(t2, w2, s2)):
                 return t1 == t2 && w1 == w2 && s1?.flags == s2?.flags && s1?.text == s2?.text
             case let (.verificationFailed(t1, r1), .verificationFailed(t2, r2)): return t1 == t2 && r1 == r2
-            case let (.state(x), .state(y)), let (.fatal(x), .fatal(y)), let (.needOther(x), .needOther(y)),
+            case let (.state(x), .state(y)), let (.fatal(x), .fatal(y)), let (.log(x), .log(y)),
+                 let (.needOther(x), .needOther(y)),
                  let (.error(x), .error(y)), let (.success(x), .success(y)):
                 return x == y
             case (.hold, .hold), (.other, .other): return true
@@ -296,6 +323,11 @@ final class OpenVPNManagement {
                 return fields.count > 1 ? .state(String(fields[1])) : .other
             }
             if line.hasPrefix(">FATAL:") { return .fatal(String(line.dropFirst(">FATAL:".count))) }
+            if line.hasPrefix(">LOG:") {
+                let fields = line.dropFirst(">LOG:".count).split(separator: ",", maxSplits: 2,
+                                                                  omittingEmptySubsequences: false)
+                return fields.count == 3 ? .log(String(fields[2])) : .other
+            }
             if line.hasPrefix(">HOLD:") { return .hold }
             if line.hasPrefix(">NEED-OK:") || line.hasPrefix(">NEED-STR:") { return .needOther(line) }
             if line.hasPrefix("ERROR:") { return .error(String(line.dropFirst("ERROR:".count)).trimmingCharacters(in: .whitespaces)) }
@@ -383,7 +415,7 @@ final class OpenVPNManagement {
                                                                         rejected: .privateKeyPassphrase)))
                 }
                 return Outcome()
-            case .other:
+            case .log, .other:
                 return Outcome()
             }
         }

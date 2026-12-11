@@ -21,9 +21,14 @@ public struct IPCRequest: Codable {
     public var kind: TunnelKind?
     /// Entered or saved credentials for an OpenVPN `up` (see `CredentialRequest`).
     public var credentials: TunnelCredentials?
+    /// A trusted network (`untrustNetwork`, `renameTrustedNetwork`): its `TrustedNetwork.id`.
+    public var networkID: String?
+    /// A trusted network's label (`trustNetwork`, `renameTrustedNetwork`).
+    public var label: String?
 
     public init(cmd: String, name: String? = nil, newName: String? = nil, config: String? = nil,
-                enabled: Bool? = nil, kind: TunnelKind? = nil, credentials: TunnelCredentials? = nil) {
+                enabled: Bool? = nil, kind: TunnelKind? = nil, credentials: TunnelCredentials? = nil,
+                networkID: String? = nil, label: String? = nil) {
         self.cmd = cmd
         self.name = name
         self.newName = newName
@@ -31,6 +36,8 @@ public struct IPCRequest: Codable {
         self.enabled = enabled
         self.kind = kind
         self.credentials = credentials
+        self.networkID = networkID
+        self.label = label
     }
 }
 
@@ -39,11 +46,19 @@ public struct TunnelInfo: Codable, Hashable {
     public var isActive: Bool
     /// nil from helpers before OpenVPN support, which only knew WireGuard.
     public var kind: TunnelKind?
+    /// Whether this is the tunnel that connects automatically; nil from older helpers.
+    public var connectsAutomatically: Bool?
+    /// Why this tunnel cannot connect automatically (it needs credentials entered), in one
+    /// sentence; nil if it can.
+    public var autoConnectUnavailable: String?
 
-    public init(name: String, isActive: Bool, kind: TunnelKind? = nil) {
+    public init(name: String, isActive: Bool, kind: TunnelKind? = nil, connectsAutomatically: Bool? = nil,
+                autoConnectUnavailable: String? = nil) {
         self.name = name
         self.isActive = isActive
         self.kind = kind
+        self.connectsAutomatically = connectsAutomatically
+        self.autoConnectUnavailable = autoConnectUnavailable
     }
 
     public var tunnelKind: TunnelKind { kind ?? .wireguard }
@@ -88,6 +103,9 @@ public struct TunnelStatus: Codable {
     public var rxBytes: UInt64?
     public var txBytes: UInt64?
     public var connectedSince: Double?
+    /// OpenVPN: what the control channel negotiated at the last handshake; nil before one is
+    /// seen or when the config's `verb` is below 2 (openvpn does not report it then).
+    public var controlChannel: ControlChannelInfo?
 
     public init(name: String, interfaceName: String? = nil, listenPort: Int? = nil, peers: [PeerStatus] = [],
                 kind: TunnelKind? = nil) {
@@ -116,6 +134,9 @@ public struct IPCResponse: Codable {
     public var blockOutsideTunnel: Bool?
     /// With ok=false from `up`: what has to be entered before the tunnel can connect.
     public var credentialsNeeded: CredentialRequest?
+    /// Automatic connection: its setting, where it stands, the current and trusted networks
+    /// (`list` and the commands that change it).
+    public var autoConnect: AutoConnectInfo?
 
     public init(ok: Bool, error: String? = nil, version: Int? = nil, build: String? = nil,
                 activeTunnel: String? = nil, activeNetworks: [String]? = nil,

@@ -53,6 +53,12 @@ struct ManageTunnelsView: View {
                             .frame(width: 8, height: 8)
                         Text(tunnel.name)
                             .lineLimit(1)
+                        if tunnel.connectsAutomatically == true {
+                            Image(systemName: "bolt.fill")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                                .help("Connects automatically")
+                        }
                         Spacer()
                         Text(tunnel.tunnelKind.displayName)
                             .font(.caption)
@@ -146,6 +152,10 @@ struct ManageTunnelsView: View {
                 case .openvpn: openVPNSections(info: info)
                 }
 
+                if state.autoConnect != nil {
+                    AutoConnectSection(state: state, controller: controller, info: info)
+                }
+
                 if configText == nil {
                     Text("Loading configuration…").foregroundColor(.secondary)
                 }
@@ -218,6 +228,11 @@ struct ManageTunnelsView: View {
                     if let keepalive = peer.persistentKeepalive {
                         row("Keepalive", "every \(keepalive) seconds")
                     }
+                    // Mixed into the handshake, a preshared key keeps recorded traffic secret
+                    // even if a quantum computer later breaks the Curve25519 key exchange.
+                    row("Preshared key", peer.presharedKey != nil
+                        ? "Yes: adds protection for recorded traffic against future quantum computers"
+                        : "No")
                     if info.isActive, let live = liveStatus(for: peer) {
                         if let handshake = live.lastHandshake {
                             row("Latest handshake", relativeTime(handshake))
@@ -261,6 +276,7 @@ struct ManageTunnelsView: View {
                     if let rx = live.rxBytes, let tx = live.txBytes {
                         row("Transfer", "\(formatBytes(rx)) received, \(formatBytes(tx)) sent")
                     }
+                    controlChannelRows(live.controlChannel)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -298,6 +314,30 @@ struct ManageTunnelsView: View {
         } else if configText != nil {
             Text("The configuration could not be read; Edit shows the problem when saving.")
                 .foregroundColor(.secondary)
+        }
+    }
+
+    /// What the control channel negotiated: the key exchange in plain words, then TLS
+    /// version and cipher.
+    @ViewBuilder
+    private func controlChannelRows(_ channel: ControlChannelInfo?) -> some View {
+        if let channel, let group = channel.keyAgreement {
+            switch channel.keyExchange {
+            case .postQuantumHybrid?:
+                row("Key exchange", "\(group): post-quantum hybrid, protects recorded traffic against "
+                    + "future quantum computers.")
+            case .postQuantum?:
+                row("Key exchange", "\(group): post-quantum, protects recorded traffic against future quantum computers.")
+            case .classic?, nil:
+                row("Key exchange", "\(group): classic, not post-quantum. A future quantum computer could "
+                    + "decrypt recorded traffic.")
+            }
+        } else {
+            row("Key exchange", "Not reported. OpenVPN shows it with “verb 2” or higher in the config, "
+                + "at the next connect or renegotiation.")
+        }
+        if let channel, let version = channel.tlsVersion {
+            row("Control channel", version + (channel.cipher.map { ", \($0)" } ?? ""))
         }
     }
 

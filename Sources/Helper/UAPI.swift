@@ -92,16 +92,25 @@ enum UAPI {
         for line in response.components(separatedBy: "\n") where line.hasPrefix("errno=") {
             let value = String(line.dropFirst("errno=".count))
             if value != "0" {
-                throw HelperError("wireguard-go rejected configuration (errno=\(value))")
+                throw HelperError("wireguard-go rejected configuration (errno=\(value))",
+                                  permanent: rejectionIsPermanent(errno: value))
             }
             return
         }
         throw HelperError("No response from wireguard-go UAPI socket")
     }
 
+    /// wireguard-go answers with a negated errno (ipc/uapi_unix.go): EINVAL and EPROTO mean
+    /// the config itself is wrong; EADDRINUSE (its ListenPort taken, by something that may
+    /// go away) and EIO can pass, so retrying may help.
+    static func rejectionIsPermanent(errno text: String) -> Bool {
+        guard let value = Int32(text) else { return true }
+        return [EINVAL, EPROTO].contains(abs(value))
+    }
+
     private static func keyToHex(_ base64: String) throws -> String {
         guard let data = Data(base64Encoded: base64), data.count == 32 else {
-            throw HelperError("Invalid key in configuration")
+            throw HelperError("Invalid key in configuration", permanent: true)
         }
         return data.map { String(format: "%02x", $0) }.joined()
     }
@@ -126,6 +135,38 @@ enum UAPI {
 }
 
 enum Endpoint {
+    /// How long looking up all peers' endpoints may take, as for OpenVPN's servers.
+    static let lookUpDeadline: TimeInterval = 4
+
+    /// Resolves every endpoint (nil stays nil) at once, for at most `deadline` seconds in all:
+    /// an endpoint that has not answered by then fails the activation (transiently, so an
+    /// automatic connection retries) instead of holding the engine lock. getaddrinfo cannot be
+    /// cancelled; a late answer is dropped.
+    static func resolveAll(_ endpoints: [String?], deadline: TimeInterval,
+                           resolve: @escaping (String) throws -> String = Endpoint.resolve) throws -> [String?] {
+        let lock = NSLock()
+        var results = [Result<String, Error>?](repeating: nil, count: endpoints.count)
+        let group = DispatchGroup()
+        for (index, endpoint) in endpoints.enumerated() {
+            guard let endpoint else { continue }
+            group.enter()
+            DispatchQueue.global().async {
+                let result = Result { try resolve(endpoint) }
+                lock.withLock { results[index] = result }
+                group.leave()
+            }
+        }
+        _ = group.wait(timeout: .now() + deadline)
+        let answered = lock.withLock { results }
+        return try endpoints.enumerated().map { index, endpoint in
+            guard let endpoint else { return nil }
+            guard let result = answered[index] else {
+                throw HelperError("Could not look up \(endpoint) within \(Int(deadline)) seconds")
+            }
+            return try result.get()
+        }
+    }
+
     /// Resolves "host:port" (or "[v6]:port") to a numeric "ip:port" / "[ip]:port" for the UAPI.
     static func resolve(_ endpoint: String) throws -> String {
         let (host, port) = try split(endpoint)
@@ -165,17 +206,17 @@ enum Endpoint {
     static func split(_ endpoint: String) throws -> (host: String, port: String) {
         if endpoint.hasPrefix("[") {
             guard let close = endpoint.firstIndex(of: "]") else {
-                throw HelperError("Invalid endpoint: \(endpoint)")
+                throw HelperError("Invalid endpoint: \(endpoint)", permanent: true)
             }
             let host = String(endpoint[endpoint.index(after: endpoint.startIndex)..<close])
             let rest = endpoint[endpoint.index(after: close)...]
             guard rest.hasPrefix(":"), rest.count > 1 else {
-                throw HelperError("Invalid endpoint (missing port): \(endpoint)")
+                throw HelperError("Invalid endpoint (missing port): \(endpoint)", permanent: true)
             }
             return (host, String(rest.dropFirst()))
         }
         guard let colon = endpoint.lastIndex(of: ":") else {
-            throw HelperError("Invalid endpoint (missing port): \(endpoint)")
+            throw HelperError("Invalid endpoint (missing port): \(endpoint)", permanent: true)
         }
         return (String(endpoint[..<colon]), String(endpoint[endpoint.index(after: colon)...]))
     }

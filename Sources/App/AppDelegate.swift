@@ -110,9 +110,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(disabledItem("Networks: \(state.activeNetworks.joined(separator: ", "))"))
         }
         if state.isActive {
-            menu.addItem(actionItem("Deactivate", #selector(deactivate)))
+            let deactivate = actionItem("Deactivate", #selector(deactivate))
+            if let auto = state.autoConnect, auto.tunnel == state.activeTunnel {
+                deactivate.toolTip = "Also pauses automatic connection until the Mac is on another network or you resume it."
+            }
+            menu.addItem(deactivate)
         }
+        addAutoConnectItems(to: menu)
         menu.addItem(.separator())
+    }
+
+    /// At most three lines, and only while automatic connection is on: where it stands, and
+    /// Resume / Pause / Trust This Network where they make sense.
+    private func addAutoConnectItems(to menu: NSMenu) {
+        guard let auto = state.autoConnect, auto.tunnel != nil else { return }
+        if let line = AutoConnectText.menuLine(auto) {
+            let item = disabledItem(line)
+            item.toolTip = AutoConnectText.status(auto)
+            menu.addItem(item)
+        }
+        switch auto.state {
+        case .paused, .stopped:
+            menu.addItem(actionItem("Resume Automatic Connection", #selector(resumeAutoConnect)))
+        case .retrying, .connecting, .checkingNetwork:
+            menu.addItem(actionItem("Pause Automatic Connection", #selector(pauseAutoConnect)))
+        default:
+            break
+        }
+        let relevant: Set<AutoConnectInfo.State> = [.connected, .connecting, .checkingNetwork, .retrying, .paused, .stopped]
+        if relevant.contains(auto.state), let network = auto.network, network.canBeTrusted, !network.isTrusted {
+            let item = actionItem("Trust This Network", #selector(trustCurrentNetwork))
+            item.toolTip = "Keep \(auto.tunnel ?? "the tunnel") off on “\(network.suggestedLabel)”. "
+                + "Remove it again in Manage Tunnels."
+            menu.addItem(item)
+        }
     }
 
     private func addTunnelSection(to menu: NSMenu) {
@@ -170,6 +201,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func deactivate() {
         controller.deactivate()
+    }
+
+    @objc private func resumeAutoConnect() {
+        controller.resumeAutoConnect()
+    }
+
+    @objc private func pauseAutoConnect() {
+        controller.pauseAutoConnect()
+    }
+
+    @objc private func trustCurrentNetwork() {
+        controller.trustCurrentNetwork()
     }
 
     @objc private func toggleBlockOutsideTunnel() {

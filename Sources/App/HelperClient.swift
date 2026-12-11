@@ -94,4 +94,31 @@ enum HelperClient {
     static func setBlockOutsideTunnel(_ enabled: Bool) throws {
         try request(IPCRequest(cmd: "setBlockOutsideTunnel", enabled: enabled), timeout: 30)
     }
+
+    // MARK: Automatic connection; each returns where it stands afterwards.
+
+    static func setAutoConnect(_ name: String, enabled: Bool) throws -> AutoConnectInfo? {
+        try request(IPCRequest(cmd: "setAutoConnect", name: name, enabled: enabled), timeout: 10).autoConnect
+    }
+
+    static func resumeAutoConnect() throws -> AutoConnectInfo? {
+        try request(IPCRequest(cmd: "resumeAutoConnect"), timeout: 10).autoConnect
+    }
+
+    static func pauseAutoConnect() throws -> AutoConnectInfo? {
+        try request(IPCRequest(cmd: "pauseAutoConnect"), timeout: 10).autoConnect
+    }
+
+    /// Trusts the network the Mac is on now; `label` nil for the helper's suggestion.
+    static func trustNetwork(label: String? = nil) throws -> AutoConnectInfo? {
+        try request(IPCRequest(cmd: "trustNetwork", label: label), timeout: 10).autoConnect
+    }
+
+    static func untrustNetwork(id: String) throws -> AutoConnectInfo? {
+        try request(IPCRequest(cmd: "untrustNetwork", networkID: id), timeout: 10).autoConnect
+    }
+
+    static func renameTrustedNetwork(id: String, label: String) throws -> AutoConnectInfo? {
+        try request(IPCRequest(cmd: "renameTrustedNetwork", networkID: id, label: label), timeout: 10).autoConnect
+    }
 }

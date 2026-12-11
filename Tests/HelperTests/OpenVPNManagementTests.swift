@@ -233,3 +233,58 @@ final class OpenVPNManagementTests: XCTestCase {
         XCTAssertThrowsError(try Engine.credentials(for: config, given: TunnelCredentials(password: "a\nb")))
     }
 }
+
+/// Reading the control channel's key exchange from openvpn's real-time log.
+final class OpenVPNControlChannelTests: XCTestCase {
+    func testParseLogLines() {
+        XCTAssertEqual(OpenVPNManagement.Message.parse(">LOG:1800000000,,Control Channel: TLSv1.3, key agreement: x25519"),
+                       .log("Control Channel: TLSv1.3, key agreement: x25519"))
+        XCTAssertEqual(OpenVPNManagement.Message.parse(">LOG:1800000000,I,Initialization Sequence Completed"),
+                       .log("Initialization Sequence Completed"))
+        XCTAssertEqual(OpenVPNManagement.Message.parse(">LOG:garbage"), .other)
+    }
+
+    func testLatestHandshakeWins() throws {
+        var pair: [Int32] = [0, 0]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair), 0)
+        defer { Darwin.close(pair[1]) }
+        let management = OpenVPNManagement(socketPath: "/nonexistent", credentials: TunnelCredentials())
+        management.attach(pair[0])
+        management.start()
+        defer { management.close() }
+
+        // Real-time log lines are asked for on attach.
+        var received = [UInt8](repeating: 0, count: 256)
+        let count = recv(pair[1], &received, received.count, 0)
+        XCTAssertEqual(String(decoding: received[0..<max(count, 0)], as: UTF8.self), "version 6\nstate on\nlog on\n")
+
+        func feed(_ lines: [String]) {
+            let data = Array(lines.map { $0 + "\r\n" }.joined().utf8)
+            XCTAssertEqual(send(pair[1], data, data.count, 0), data.count)
+        }
+        func waitFor(_ group: String?) {
+            for _ in 0..<200 where management.controlChannel?.keyAgreement != group { usleep(5_000) }
+        }
+
+        XCTAssertNil(management.controlChannel, "nothing before a handshake (or at verb 1)")
+        feed([">LOG:1800000000,,Control Channel: TLSv1.3, cipher TLSv1.3 TLS_AES_256_GCM_SHA384, peer certificate: "
+              + "384 bits ECsecp384r1, signature: ecdsa-with-SHA384, peer temporary key: 253 bits X25519, peer signing "
+              + "digest/type: ecdsa_secp384r1_sha384 ECDSA, key agreement: x25519"])
+        waitFor("x25519")
+        XCTAssertEqual(management.controlChannel?.keyExchange, .classic)
+
+        // A renegotiation that got a hybrid group, then lines that are not openvpn's own:
+        // a continuation line of a logged message has no ">LOG:" prefix, and history (log all)
+        // is not asked for.
+        feed([">LOG:1800003600,,Control Channel: TLSv1.3, cipher TLSv1.3 TLS_AES_256_GCM_SHA384, peer certificate: "
+              + "384 bits ECsecp384r1, signature: ecdsa-with-SHA384, peer signing digest/type: ecdsa_secp384r1_sha384 "
+              + "ECDSA, key agreement: X25519MLKEM768",
+              "1800003601,,Control Channel: TLSv1.3, cipher TLSv1.3 TLS_AES_128_GCM_SHA256, key agreement: ffdhe2048",
+              ">LOG:1800003602,I,PUSH: Received control message: 'Control Channel: TLSv1.3, key agreement: ffdhe2048'"])
+        waitFor("X25519MLKEM768")
+        usleep(50_000)
+        XCTAssertEqual(management.controlChannel,
+                       ControlChannelInfo(tlsVersion: "TLSv1.3", cipher: "TLS_AES_256_GCM_SHA384", keyAgreement: "X25519MLKEM768"))
+        XCTAssertEqual(management.controlChannel?.keyExchange, .postQuantumHybrid)
+    }
+}

@@ -2,7 +2,13 @@ import Foundation
 
 struct HelperError: LocalizedError {
     let message: String
-    init(_ message: String) { self.message = message }
+    /// Trying again cannot help (the config or the helper's installation is wrong): an
+    /// automatic connection stops retrying (see `AutoConnect.isPermanent`).
+    var permanent = false
+    init(_ message: String, permanent: Bool = false) {
+        self.message = message
+        self.permanent = permanent
+    }
     var errorDescription: String? { message }
 }
 

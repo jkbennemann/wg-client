@@ -205,6 +205,35 @@ final class OpenVPNE2ETests: XCTestCase {
         XCTAssertEqual(settings.searchDomains, ["corp.e2e.test"])
     }
 
+    func testControlChannelKeyExchangeIsRead() throws {
+        // Both ends are the bundled openvpn with OpenSSL 3.5, which offers X25519MLKEM768 first.
+        let alice = TunnelCredentials(username: "alice", password: #"correct "horse" \ battery"#)
+        let hybrid = try connect(config(extra: "auth-user-pass"), given: alice)
+        let channel = try XCTUnwrap(waitForControlChannel(hybrid.management), clientLog(hybrid))
+        XCTAssertEqual(channel.tlsVersion, "TLSv1.3")
+        XCTAssertEqual(channel.keyAgreement, "X25519MLKEM768")
+        XCTAssertEqual(channel.keyExchange, .postQuantumHybrid)
+        XCTAssertNotNil(channel.cipher)
+
+        // A client that allows only a classic group.
+        let classic = try connect(config(extra: "auth-user-pass\ntls-groups X25519"), given: alice)
+        let classicChannel = try XCTUnwrap(waitForControlChannel(classic.management), clientLog(classic))
+        XCTAssertEqual(classicChannel.keyExchange, .classic, classicChannel.keyAgreement ?? "no group")
+
+        // Below verb 2 openvpn does not print it: unknown, not a guess.
+        let quiet = try connect(config(extra: "auth-user-pass\nverb 1"), given: alice)
+        XCTAssertNil(waitForControlChannel(quiet.management, timeout: 1))
+    }
+
+    private func waitForControlChannel(_ management: OpenVPNManagement, timeout: TimeInterval = 5) -> ControlChannelInfo? {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if let channel = management.controlChannel { return channel }
+            usleep(20_000)
+        }
+        return nil
+    }
+
     // MARK: - Driving openvpn like the helper does
 
     private struct Running {

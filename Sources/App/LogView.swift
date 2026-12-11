@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 import Shared
 
 struct LogView: View {
@@ -16,11 +17,18 @@ struct LogView: View {
                 if loading {
                     ProgressView().controlSize(.small)
                 }
-                Button {
-                    NSWorkspace.shared.selectFile(IPC.logPath, inFileViewerRootedAtPath: "")
-                } label: {
-                    Label("Reveal in Finder", systemImage: "folder")
+                // The file itself is root-only (it can hold OpenVPN usernames), so Finder could
+                // not open it; these work on the text the helper sent.
+                Button(action: copyAll) {
+                    Label("Copy", systemImage: "doc.on.doc")
                 }
+                .disabled(text.isEmpty)
+                .help("Copy the whole log shown here")
+                Button(action: saveAs) {
+                    Label("Save As…", systemImage: "square.and.arrow.down")
+                }
+                .disabled(text.isEmpty)
+                .help("Save the log shown here to a file, e.g. to attach to a bug report")
                 Button(action: load) {
                     Label("Refresh", systemImage: "arrow.clockwise")
                 }
@@ -40,6 +48,30 @@ struct LogView: View {
         if let errorMessage { return errorMessage }
         if text.isEmpty && !loading { return "(log is empty)" }
         return text
+    }
+
+    private func copyAll() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    private func saveAs() {
+        let panel = NSSavePanel()
+        panel.title = "Save Log"
+        panel.nameFieldStringValue = "wg-client-helper.log"
+        panel.allowedContentTypes = [.plainText, .log]
+        panel.allowsOtherFileTypes = true
+        let snapshot = text
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try snapshot.write(to: url, atomically: true, encoding: .utf8)
+        } catch {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Could not save the log"
+            alert.informativeText = error.localizedDescription
+            alert.runModal()
+        }
     }
 
     private func load() {

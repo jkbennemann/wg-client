@@ -39,11 +39,23 @@ do {
     exit(1)
 }
 
+// Brings the tunnel set to connect automatically up and down (see AutoConnect). Created
+// before the engine adopts a running tunnel, so it hears of that tunnel dropping.
+let autoConnector = AutoConnector(engine: engine)
+
 engine.reconcileOnStartup()
 
-// Keeps the active tunnel's endpoint pin and DNS following the physical network.
-let networkMonitor = NetworkMonitor { engine.reconcileNetwork() }
+// Keeps the active tunnel's endpoint pin and DNS following the physical network, and lets
+// automatic connection decide again on each new network.
+let networkMonitor = NetworkMonitor {
+    engine.reconcileNetwork()
+    autoConnector.evaluate("network change")
+}
 networkMonitor.start()
+
+let powerMonitor = PowerMonitor { autoConnector.wake() }
+powerMonitor.start()
+autoConnector.start()
 
 let logTrimTimer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "log-trim"))
 logTrimTimer.schedule(deadline: .now() + .seconds(15 * 60), repeating: .seconds(15 * 60))
@@ -117,12 +129,21 @@ func dispatch(_ request: IPCRequest) -> IPCResponse {
 
         case "list":
             let active = engine.activeName
-            let tunnels = TunnelStore.list().map {
-                TunnelInfo(name: $0.name, isActive: $0.name == active, kind: $0.kind)
+            let automatic = HelperSettings.autoConnectTunnel
+            let tunnels = TunnelStore.list().map { stored -> TunnelInfo in
+                var unavailable: String?
+                if stored.kind == .openvpn, let (text, kind) = try? TunnelStore.read(name: stored.name),
+                   case .needsCredentials(let why) = AutoConnect.usability(kind: kind, configText: text) {
+                    unavailable = why
+                }
+                return TunnelInfo(name: stored.name, isActive: stored.name == active, kind: stored.kind,
+                                  connectsAutomatically: stored.name == automatic, autoConnectUnavailable: unavailable)
             }
-            return IPCResponse(ok: true, activeTunnel: active,
-                               activeNetworks: engine.activeNetworks, tunnels: tunnels,
-                               blockOutsideTunnel: HelperSettings.blockOutsideTunnel)
+            var response = IPCResponse(ok: true, activeTunnel: active,
+                                       activeNetworks: engine.activeNetworks, tunnels: tunnels,
+                                       blockOutsideTunnel: HelperSettings.blockOutsideTunnel)
+            response.autoConnect = autoConnector.info()
+            return response
 
         case "import":
             guard let name = request.name, let config = request.config else {
@@ -132,6 +153,7 @@ func dispatch(_ request: IPCRequest) -> IPCResponse {
             try kind.validate(config)
             try TunnelStore.write(name: name, kind: kind, config: config)
             log("Imported \(kind.displayName) tunnel \(name)")
+            autoConnector.configChanged(name)
             return IPCResponse(ok: true)
 
         case "get":
@@ -147,32 +169,48 @@ func dispatch(_ request: IPCRequest) -> IPCResponse {
             try kind.validate(config)
             try TunnelStore.write(name: name, kind: kind, config: config)
             log("Updated tunnel \(name)")
+            autoConnector.configChanged(name)
             return IPCResponse(ok: true)
 
         case "rename":
             guard let name = request.name, let newName = request.newName else {
                 throw HelperError("rename requires name and newName")
             }
-            try TunnelStore.rename(from: name, to: newName)
-            engine.renameActive(from: name, to: newName)
+            try autoConnector.userOperation {
+                try engine.renameTunnel(from: name, to: newName) {
+                    try TunnelStore.rename(from: name, to: newName)
+                    HelperSettings.tunnelRenamed(from: name, to: newName)
+                }
+            }
             log("Renamed tunnel \(name) to \(newName)")
             return IPCResponse(ok: true)
 
         case "delete":
             guard let name = request.name else { throw HelperError("delete requires name") }
-            if engine.activeName == name { try engine.down() }
-            try TunnelStore.delete(name: name)
+            try autoConnector.userOperation {
+                try engine.deleteTunnel(name: name) {
+                    try TunnelStore.delete(name: name)
+                    HelperSettings.tunnelRenamed(from: name, to: nil)
+                }
+            }
             log("Deleted tunnel \(name)")
             return IPCResponse(ok: true)
 
         case "up":
             guard let name = request.name else { throw HelperError("up requires name") }
-            try engine.activate(name: name, credentials: request.credentials)
+            try autoConnector.userOperation {
+                try engine.activate(name: name, credentials: request.credentials,
+                                    onActivated: { autoConnector.userConnected(name, at: $0) })
+            }
             return IPCResponse(ok: true, activeTunnel: engine.activeName,
                                activeNetworks: engine.activeNetworks)
 
         case "down":
-            try engine.down()
+            try autoConnector.userOperation {
+                // Recorded before the evaluation that follows the request: disconnecting the
+                // automatic tunnel by hand pauses it.
+                autoConnector.userDisconnected(try engine.down())
+            }
             return IPCResponse(ok: true)
 
         case "status":
@@ -189,6 +227,38 @@ func dispatch(_ request: IPCRequest) -> IPCResponse {
             engine.applySettings()
             return IPCResponse(ok: true, blockOutsideTunnel: HelperSettings.blockOutsideTunnel)
 
+        // Automatic connection (see AutoConnect). Each answers with where it stands now.
+        case "setAutoConnect":
+            guard let name = request.name, let enabled = request.enabled else {
+                throw HelperError("setAutoConnect requires name and enabled")
+            }
+            try autoConnector.setTunnel(name, enabled: enabled)
+            return autoConnectResponse()
+
+        case "resumeAutoConnect":
+            autoConnector.resume()
+            return autoConnectResponse()
+
+        case "pauseAutoConnect":
+            autoConnector.pause()
+            return autoConnectResponse()
+
+        case "trustNetwork":
+            try autoConnector.trustCurrentNetwork(label: request.label)
+            return autoConnectResponse()
+
+        case "untrustNetwork":
+            guard let id = request.networkID else { throw HelperError("untrustNetwork requires networkID") }
+            try autoConnector.untrustNetwork(id: id)
+            return autoConnectResponse()
+
+        case "renameTrustedNetwork":
+            guard let id = request.networkID, let label = request.label else {
+                throw HelperError("renameTrustedNetwork requires networkID and label")
+            }
+            try autoConnector.renameTrustedNetwork(id: id, label: label)
+            return autoConnectResponse()
+
         default:
             throw HelperError("Unknown command: \(request.cmd)")
         }
@@ -199,6 +269,12 @@ func dispatch(_ request: IPCRequest) -> IPCResponse {
     } catch {
         return IPCResponse(ok: false, error: error.localizedDescription)
     }
+}
+
+func autoConnectResponse() -> IPCResponse {
+    var response = IPCResponse(ok: true)
+    response.autoConnect = autoConnector.info()
+    return response
 }
 
 func handle(_ fd: Int32) {

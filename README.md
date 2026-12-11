@@ -57,6 +57,9 @@ configs).
   user** (checked via `getpeereid`). Configs (private keys) are stored root-only
   in `/Library/Application Support/WGClient/tunnels`.
 - One tunnel is active at a time; activating another one switches over.
+- One tunnel can be set to **connect automatically**; the helper brings it up on its own,
+  also with the app closed and before anyone logs in (see
+  [Connecting automatically](#connecting-automatically)).
 
 ## Building
 
@@ -148,7 +151,10 @@ users an admin prompt.
    **Deactivate**) to disconnect. Activating another tunnel switches directly.
 5. **Manage Tunnels** shows interface/peer details, live handshake and transfer
    stats, and lets you edit, rename (Rename… button or right-click a tunnel in
-   the list), or delete configs.
+   the list), or delete configs. For WireGuard it shows whether each peer has a
+   preshared key (which protects recorded traffic against future quantum computers);
+   for a connected OpenVPN tunnel, which key exchange its control channel negotiated
+   (see [OpenVPN](#openvpn)).
 6. **Block Traffic Outside the Tunnel** (on by default) decides what happens to
    traffic that would bypass a full tunnel (`0.0.0.0/0` / `::/0`): connections
    opened before connecting, and sockets bound to Wi-Fi/Ethernet. On, the helper
@@ -159,6 +165,8 @@ users an admin prompt.
    Off, those connections keep running outside the tunnel until they close. Either way the helper adds a default route scoped to the physical
    interface: without it, macOS drops such packets as unroutable and apps hang for
    20–30 s after connecting.
+7. **Connect automatically** (in Manage Tunnels) keeps one tunnel up wherever the Mac
+   is, except on networks you trust; see [Connecting automatically](#connecting-automatically).
 
 Switching directly from one active tunnel to another performs a **make-before-break
 handover**: the incoming tunnel is fully brought up on its own interface while the
@@ -177,6 +185,86 @@ domains), `MTU`, `ListenPort`, `PublicKey`, `PresharedKey`, `AllowedIPs`,
 `Endpoint`, `PersistentKeepalive`. `PreUp`/`PostUp`/`PreDown`/`PostDown`
 scripts are deliberately **not** executed (the helper runs as root) and are
 ignored with a warning.
+
+## Connecting automatically
+
+Turn on **Connect automatically** for a tunnel in Manage Tunnels, and the helper brings it
+up on its own: when it starts (at boot, before anyone logs in), when the Mac joins a
+network or wakes from sleep, and again after the tunnel drops. It works with the app closed.
+Whatever starts the helper's decision is an event (a network change, a wake, a drop, one of
+your requests) or a timer it set itself; it never polls.
+
+- **One tunnel.** Only one tunnel connects automatically; turning it on for one turns it
+  off for the one that had it.
+- **Trusted networks** keep it off: home or office, where the network itself is the one
+  you trust. **Trust This Network** (in the menu, or in the tunnel's Automatic Connection
+  box in Manage Tunnels) adds the network the Mac is on; the list there shows which
+  network that is and whether it is trusted, and lets you rename or remove entries. On a
+  trusted network the tunnel is not brought up, and if the helper brought it up, it is
+  taken down on arrival. A tunnel you connected by hand is left alone.
+- **Your actions win.** Disconnect the automatic tunnel by hand and automatic connection
+  pauses until the Mac is on another network or you choose **Resume**. Waking from sleep
+  does not end a pause (a Mac also wakes on its own, for Power Nap). Connect another
+  tunnel by hand, and nothing automatic happens while it is up; once you disconnect it, the
+  automatic tunnel comes back (unless the network is trusted). Any of your requests (connect,
+  disconnect, rename, delete) and **Pause** stop an automatic connection that is under way,
+  so they never wait for it; if one still finishes after a Pause, it is taken down again.
+- **Failures.** When connecting fails or the tunnel drops, the helper tries again after
+  5 s, then 15 s, 30 s, 1, 2 and 5 minutes, and keeps trying every 5 minutes; a new network
+  or a wake starts again at once. It stops trying when retrying cannot help: the server
+  rejected the credentials, the config is wrong (also when OpenVPN refuses an option or
+  cannot load a certificate or key), or the helper's installation is broken. Resume,
+  editing the tunnel or connecting it by hand starts it again. Offline, it waits. A wake
+  starts the backoff afresh.
+- **Not for tunnels that ask for credentials.** An OpenVPN tunnel that needs anything
+  typed when connecting (a password, a passphrase, a challenge) cannot connect
+  automatically: nobody is there to type it, and the helper cannot read what the app keeps
+  in your login keychain. Credentials embedded in the config (`<auth-user-pass>` with
+  username and password) work.
+- The menu shows one status line while it is on (connected automatically, paused, off on
+  a trusted network, retrying, stopped), with Resume, Pause or Trust This Network where
+  they apply. The log has a line for every automatic connect and disconnect and why.
+
+**How a network is recognised.** A root daemon cannot read Wi-Fi names (that needs
+Location permission, which only an app you approve can have), so the helper recognises a
+network by its routers: the IPv4 default gateway's address with its hardware (MAC) address
+from the ARP table, and the IPv6 router's link-local address with its hardware address from
+the neighbor table (`ndp`), as far as the network has them. A dual-stack network is one
+network whichever family comes up first; another router address or hardware address in the
+same family makes it another network. A router missing from the tables is nudged with one
+empty UDP packet and looked up again, up to three times. A network whose routers show no
+hardware address (a point-to-point link, some tethering) cannot be trusted. The suggested
+name is the network's DHCP domain and the router's address, such as
+`fritz.box (192.168.178.1)`; rename it as you like.
+
+**When the hardware address cannot be read**, the helper never takes that for "trusted":
+
+- On a router address that belongs to a trusted network, it looks again three times, 5 s
+  apart, and then connects. If lookups keep switching between finding the router and not,
+  the helper takes the tunnel down on that network at most three times; after that the
+  tunnel stays up there until the Mac is on another network or you resume.
+- A pause is only ended by a network known to be another one. If the helper cannot tell
+  (the same router address, a hardware address not read on one side), the pause stays: the
+  helper does not reconnect against your Disconnect on doubt. This means the tunnel can
+  stay off on another network that happens to use the same router address (192.168.1.1 is
+  common) until you choose Resume.
+
+**Caveats.**
+
+- Trusting a network is a convenience, not a security measure. Anyone on a network can
+  make a router answer with the address and hardware address of one you trust (both are
+  visible to every device on that network), and the tunnel then stays off there.
+- Behind a sign-in page (hotel, train or café Wi-Fi), a full tunnel cannot connect until
+  you have signed in, and the sign-in page cannot load while the tunnel holds the traffic.
+  Disconnect the tunnel (which pauses automatic connection on that network), sign in,
+  then connect again or choose Resume.
+- The pause and the retry state live in the helper's state directory under `/var/run`,
+  which a restart of the Mac empties: after a reboot the automatic tunnel connects again.
+  A pause made while the helper had never seen a network lasts until Resume.
+
+This is covered by unit tests of the decisions (every case above), of the network
+identification (sample `arp`/`ndp` output) and of the settings files; it has not yet been
+run through the installed helper on a real network change, wake or boot.
 
 ## Stale connections
 
@@ -320,7 +408,16 @@ until it is reconnected. A server left to openvpn by name cannot be reconnected 
 the rules block DNS. Blocking for OpenVPN is covered by unit tests of the rules and
 addresses only; it has not been tried against a live full-tunnel OpenVPN server.
 Connecting waits up to 20 s for the server; the log (**View Log**) has OpenVPN's
-own output. A switch from or to an OpenVPN tunnel stops the old tunnel first
+own output.
+
+**Key exchange.** For a connected OpenVPN tunnel, Manage Tunnels shows which key exchange
+the control channel negotiated (it agrees the keys for all traffic) and says whether it is
+a post-quantum hybrid, such as `X25519MLKEM768`, which protects recorded traffic against
+future quantum computers, or classic, such as `x25519`. The bundled OpenVPN (OpenSSL 3.5)
+uses the hybrid by default when the server supports it. OpenVPN has no query for this; it
+prints a `Control Channel:` line at each handshake and renegotiation, which the helper reads
+from openvpn's management interface (its real-time log), the latest one winning. OpenVPN
+prints that line only at `verb 2` or higher; below, the key exchange shows as not reported. A switch from or to an OpenVPN tunnel stops the old tunnel first
 instead of handing over.
 
 ## Updating & uninstalling
@@ -369,7 +466,8 @@ Then drag the app to the Trash.
 
 ## Troubleshooting
 
-- Helper log: **View Log** in the menu-bar menu or the ••• menu in Manage Tunnels. The
+- Helper log: **View Log** in the menu-bar menu or the ••• menu in Manage Tunnels, where
+  **Copy** and **Save As…** take the text shown (to attach to a bug report, say). The
   file, `/var/log/wg-client-helper.log`, is readable by root only (it can hold OpenVPN
   usernames), so reading it directly needs `sudo`; it includes wireguard-go and openvpn
   output
@@ -458,7 +556,9 @@ list optimistically before the helper round-trip completes.
   open, and they hang until the app times them out (often 10–30 s).
 - When openvpn reconnects on its own and gets a different address, connections on the
   old address are not reset; they hang until the app times them out.
-- No on-demand activation.
+- Connecting automatically recognises networks by their router, not by Wi-Fi name, and
+  cannot be used for OpenVPN tunnels that ask for credentials when connecting (see
+  [Connecting automatically](#connecting-automatically)).
 - OpenVPN: only one `dns server` entry is used, so a server that sends different
   domains to different DNS servers gets the first usable one for its domains. Smart
   cards and hardware tokens (PKCS#11), `management-external-key` and proxy credentials

@@ -72,11 +72,18 @@ enum OpenVPN {
     /// Waits until `connected` reports the tunnel up. Fails, after stopping openvpn with
     /// `stop`, when openvpn asks for credentials it was not given or reports them rejected
     /// (a `CredentialsNeededError`), exits, or takes longer than `timeout`.
+    /// `isCancelled`: checked on every round; when it turns true openvpn is stopped and
+    /// `ActivationCancelled` thrown.
     static func awaitConnection<T>(process: Process, management: OpenVPNManagement, timeout: TimeInterval,
-                                   server: String, stop: (Int32) -> Void, connected: () -> T?) throws -> T {
+                                   server: String, stop: (Int32) -> Void, connected: () -> T?,
+                                   isCancelled: () -> Bool = { false }) throws -> T {
         let deadline = Date().addingTimeInterval(timeout)
         while true {
             if let result = connected() { return result }
+            if isCancelled() {
+                stop(process.processIdentifier)
+                throw ActivationCancelled()
+            }
             if let problem = management.problem {
                 stop(process.processIdentifier)
                 throw problem.error
@@ -85,8 +92,10 @@ enum OpenVPN {
                 // Its last words (a rejected passphrase, a fatal error) may still be in flight.
                 management.drain(timeout: 0.5)
                 if let problem = management.problem { throw problem.error }
-                let reason = management.fatalMessage.map { ": \($0)" } ?? ". The log (View Log) shows why, e.g. a rejected certificate."
-                throw HelperError("OpenVPN stopped before it connected to \(server)\(reason)")
+                let fatal = management.fatalMessage
+                let reason = fatal.map { ": \($0)" } ?? ". The log (View Log) shows why, e.g. a rejected certificate."
+                throw HelperError("OpenVPN stopped before it connected to \(server)\(reason)",
+                                  permanent: isConfigError(fatal: fatal))
             }
             if Date() > deadline {
                 stop(process.processIdentifier)
@@ -95,6 +104,20 @@ enum OpenVPN {
             }
             usleep(20_000)
         }
+    }
+
+    /// Whether openvpn's last fatal message says the config (its certificates, keys, ciphers
+    /// or options) is wrong, which retrying cannot fix. Network trouble is never fatal to
+    /// openvpn before it gives up on all servers (`connect-retry-max`), which may pass.
+    static func isConfigError(fatal: String?) -> Bool {
+        guard let fatal else { return false }
+        let configErrors = [
+            "Cannot load", "Cannot use", "Cannot pre-load", "Cipher ", "Failed to set", "HMAC ",
+            "Private key does not match", "Error reading", "Error opening file", "Key #", "ERROR: invalid",
+            "ERROR: Invalid", "ERROR: not enough data", "ERROR: --tls-crypt", "Footer text not found",
+            "No usable connection profiles", "Options error", "X509 name was missing",
+        ]
+        return configErrors.contains { fatal.hasPrefix($0) }
     }
 
     // MARK: - Hook (runs inside openvpn's child process)
