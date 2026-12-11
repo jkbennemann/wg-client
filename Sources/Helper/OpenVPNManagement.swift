@@ -9,9 +9,16 @@ import Shared
 /// whenever it needs a username, password, private-key passphrase or challenge response:
 /// when connecting, and again on reconnects and renegotiations (`auth-nocache`, an
 /// expired auth token, a key reloaded without `persist-key`). The answers come from
-/// credentials held in memory for the tunnel's lifetime; they are never written to disk
-/// or logged. What cannot be answered, or what openvpn reports as rejected, becomes the
+/// credentials held in memory for the tunnel's lifetime and are never written to disk.
+/// Passwords, passphrases and responses are never logged; openvpn itself logs the
+/// username command (`MANAGEMENT: CMD 'username …'`) to the helper's log, which is
+/// root-only. What cannot be answered, or what openvpn reports as rejected, becomes the
 /// `problem` the caller acts on.
+///
+/// Every answer is one command line, and every value in it is checked against
+/// `CredentialLimits` first: openvpn reads a line into a 1024-byte buffer and, when it
+/// overflows, parses the rest as a new command. The password goes out only after openvpn
+/// accepted the username, so nothing is sent that openvpn did not ask for.
 ///
 /// No `--management-hold`: openvpn already waits for a management client before it asks
 /// anything, and repeats a pending question to each client that connects, so a hold would
@@ -53,7 +60,7 @@ final class OpenVPNManagement {
     private var problemValue: Problem?
     private var problemHandler: ((Problem) -> Void)?
     private var fatalValue: String?
-    private var readerDone = DispatchSemaphore(value: 0)
+    private let readerDone = DispatchSemaphore(value: 0)
 
     /// - Parameters:
     ///   - credentials: what the user entered, merged with credentials embedded in the config.
@@ -101,18 +108,7 @@ final class OpenVPNManagement {
         while Date() < deadline {
             if FileManager.default.fileExists(atPath: socketPath),
                let socket = try? UnixSocket.connect(path: socketPath, timeout: 5) {
-                var on: Int32 = 1
-                setsockopt(socket, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
-                // Blocking reads from here on: the reader waits for openvpn as long as it runs.
-                var forever = timeval(tv_sec: 0, tv_usec: 0)
-                setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &forever, socklen_t(MemoryLayout<timeval>.size))
-                lock.lock()
-                fd = socket
-                lock.unlock()
-                // Version 6: usernames-only prompts, and passwords sent base64-encoded over
-                // several lines, which needs no escaping and reports one that is too long
-                // instead of cutting it off. State changes tell when a login went through.
-                send(["version 6", "state on"])
+                attach(socket)
                 return
             }
             guard isAlive() else {
@@ -122,6 +118,20 @@ final class OpenVPNManagement {
             usleep(5_000)
         }
         throw HelperError("Could not reach OpenVPN's management interface (\(lastError?.localizedDescription ?? "timed out"))")
+    }
+
+    /// Takes over a connected socket (also how tests hand one in).
+    func attach(_ socket: Int32) {
+        var on: Int32 = 1
+        setsockopt(socket, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+        // Blocking reads from here on: the reader waits for openvpn as long as it runs.
+        var forever = timeval(tv_sec: 0, tv_usec: 0)
+        setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &forever, socklen_t(MemoryLayout<timeval>.size))
+        lock.lock()
+        fd = socket
+        lock.unlock()
+        // Version 6: username-only questions. State changes tell when a login went through.
+        send(["version 6", "state on"])
     }
 
     /// Starts answering openvpn on a thread of its own.
@@ -137,19 +147,20 @@ final class OpenVPNManagement {
     }
 
     /// Hangs up. openvpn keeps running and listens for the next client.
+    ///
+    /// The descriptor belongs to the reader once it runs: it closes it, under the lock and
+    /// setting `fd` to -1, when its loop ends. Here it is only shut down (which wakes the
+    /// reader), under the same lock and only while `fd` is still set, so a descriptor the
+    /// reader already closed, and whose number the process may have reused, is never touched.
     func close() {
-        lock.lock()
+        lock.lock(); defer { lock.unlock() }
         closed = true
-        let socket = fd
-        let running = readerRunning
-        lock.unlock()
-        guard socket >= 0 else { return }
-        if running {
-            // Wakes the reader, which closes the descriptor itself.
-            shutdown(socket, SHUT_RDWR)
+        guard fd >= 0 else { return }
+        if readerRunning {
+            shutdown(fd, SHUT_RDWR)
         } else {
-            Darwin.close(socket)
-            lock.lock(); fd = -1; lock.unlock()
+            Darwin.close(fd)
+            fd = -1
         }
     }
 
@@ -183,18 +194,16 @@ final class OpenVPNManagement {
         let wasClosed = closed
         readerRunning = false
         fd = -1
-        lock.unlock()
         Darwin.close(socket)
+        lock.unlock()
         readerDone.signal()
         if !wasClosed { log("OpenVPN closed its management connection") }
     }
 
     private func handle(_ line: String) {
         let message = Message.parse(line)
-        if case .fatal(let text) = message {
-            lock.lock(); fatalValue = text; lock.unlock()
-        }
         lock.lock()
+        if case .fatal(let text) = message { fatalValue = Responder.sanitized(text) }
         let isClosed = closed
         let outcome = responder.respond(to: message)
         lock.unlock()
@@ -213,11 +222,14 @@ final class OpenVPNManagement {
         if first { handler?(problem) }
     }
 
+    /// Sends on the reader thread (or before it starts), the only one that closes the
+    /// descriptor, so it stays valid while in use.
     private func send(_ commands: [String]) {
         lock.lock()
         let socket = fd
+        let isClosed = closed
         lock.unlock()
-        guard socket >= 0 else { return }
+        guard socket >= 0, !isClosed else { return }
         let payload = Data(commands.map { $0 + "\n" }.joined().utf8)
         try? UnixSocket.sendAll(socket, payload)
     }
@@ -235,6 +247,8 @@ final class OpenVPNManagement {
         case hold
         case needOther(String)
         case error(String)
+        /// `SUCCESS: …` to a command.
+        case success(String)
         case other
 
         static func == (a: Message, b: Message) -> Bool {
@@ -243,7 +257,7 @@ final class OpenVPNManagement {
                 return t1 == t2 && w1 == w2 && s1?.flags == s2?.flags && s1?.text == s2?.text
             case let (.verificationFailed(t1, r1), .verificationFailed(t2, r2)): return t1 == t2 && r1 == r2
             case let (.state(x), .state(y)), let (.fatal(x), .fatal(y)), let (.needOther(x), .needOther(y)),
-                 let (.error(x), .error(y)):
+                 let (.error(x), .error(y)), let (.success(x), .success(y)):
                 return x == y
             case (.hold, .hold), (.other, .other): return true
             default: return false
@@ -285,6 +299,7 @@ final class OpenVPNManagement {
             if line.hasPrefix(">HOLD:") { return .hold }
             if line.hasPrefix(">NEED-OK:") || line.hasPrefix(">NEED-STR:") { return .needOther(line) }
             if line.hasPrefix("ERROR:") { return .error(String(line.dropFirst("ERROR:".count)).trimmingCharacters(in: .whitespaces)) }
+            if line.hasPrefix("SUCCESS:") { return .success(String(line.dropFirst("SUCCESS:".count)).trimmingCharacters(in: .whitespaces)) }
             return .other
         }
 
@@ -315,6 +330,8 @@ final class OpenVPNManagement {
         private var answeredPrivateKey = false
         /// The static challenge last asked, to ask it again with a rejected password.
         private var lastStaticChallenge: CredentialRequest.Challenge?
+        /// The password command, held back until openvpn accepted the username.
+        private var pendingPassword: String?
 
         init(credentials: TunnelCredentials, usernameOnly: Bool, connected: Bool) {
             self.credentials = credentials
@@ -325,6 +342,7 @@ final class OpenVPNManagement {
         mutating func respond(to message: Message) -> Outcome {
             switch message {
             case let .need(type, what, staticChallenge):
+                pendingPassword = nil
                 let outcome = answer(type: type, what: what, staticChallenge: staticChallenge)
                 if !outcome.commands.isEmpty { answered += 1 }
                 return outcome
@@ -339,18 +357,28 @@ final class OpenVPNManagement {
             case .hold:
                 // Not asked for, but a held openvpn would wait forever.
                 return Outcome(commands: ["hold release"])
-            case .needOther(let line):
-                return Outcome(problem: .unsupported("OpenVPN asks for a confirmation WG Client cannot give (\(line.prefix(80)))."))
-            case .error(let text):
-                if text.contains("password too long") {
-                    return Outcome(problem: .unsupported("The password is longer than OpenVPN accepts (127 characters)."))
+            case .needOther:
+                return Outcome(problem: .unsupported("OpenVPN asks for a confirmation WG Client cannot give."))
+            case .success(let text):
+                // "'Auth' username entered, but not yet verified": now the password.
+                if let password = pendingPassword, text.hasPrefix("'Auth' username entered") {
+                    pendingPassword = nil
+                    return Outcome(commands: [password])
                 }
-                return Outcome(log: "OpenVPN management: \(text)")
+                return Outcome()
+            case .error(let text):
+                if pendingPassword != nil {
+                    pendingPassword = nil
+                    return Outcome(problem: .unsupported("OpenVPN did not take the username."),
+                                   log: "OpenVPN management: the username was refused (\(Self.describe(error: text)))")
+                }
+                return Outcome(log: "OpenVPN management: a command was refused (\(Self.describe(error: text)))")
             case .fatal(let text):
                 // A wrong passphrase is reported as "Verification Failed" only when OpenSSL
-                // says "bad decrypt"; now and then a wrong key decrypts to garbage that
-                // fails later, and openvpn just gives up with this.
-                if answeredPrivateKey, text.contains("private key password verification failed") {
+                // says "bad decrypt"; now and then a wrong key decrypts to garbage that fails
+                // later, and openvpn gives up with exactly this message (init.c). Matched
+                // whole: no server text can make it up.
+                if answeredPrivateKey, text == "Error: private key password verification failed" {
                     return Outcome(problem: .rejected(CredentialRequest(privateKeyPassphrase: true,
                                                                         rejected: .privateKeyPassphrase)))
                 }
@@ -368,49 +396,67 @@ final class OpenVPNManagement {
                     return Outcome(problem: .needs(CredentialRequest(privateKeyPassphrase: true)),
                                    log: "OpenVPN asks for the private key's passphrase")
                 }
+                guard let command = Self.command("password", type: type, passphrase) else {
+                    return Self.unsendable("private key passphrase")
+                }
                 answeredPrivateKey = true
-                return Outcome(commands: Self.password(type: type, passphrase))
+                return Outcome(commands: [command])
 
             case ("Auth", "username"):
                 guard let username = credentials.username, !username.isEmpty else {
                     return Outcome(problem: .needs(CredentialRequest(username: true)),
                                    log: "OpenVPN asks for a username")
                 }
-                return Outcome(commands: ["username \"Auth\" \(Self.quote(username))"])
+                guard let command = Self.command("username", type: type, username) else {
+                    return Self.unsendable("username")
+                }
+                return Outcome(commands: [command])
 
             case ("Auth", "username/password"):
-                // The answer to a server's challenge goes out once, with the username it was
-                // issued for, in place of the password.
-                if let state = credentials.challengeState, !dynamicAnswered,
-                   let username = credentials.username {
+                var username: String
+                var password: String
+                if let state = credentials.challengeState, !dynamicAnswered, let issuedTo = credentials.username {
+                    // The answer to a server's challenge goes out once, with the username it
+                    // was issued for, in place of the password.
+                    guard CredentialLimits.isValidChallengeState(state) else { return Self.unsendable("challenge") }
                     dynamicAnswered = true
-                    let response = credentials.challengeResponse ?? ""
-                    return Outcome(commands: ["username \"Auth\" \(Self.quote(username))"]
-                                   + Self.password(type: type, "CRV1::\(state)::\(response)"))
-                }
-                lastStaticChallenge = staticChallenge.map { .init(text: $0.text, echo: $0.flags & 1 != 0) }
-                var missing = CredentialRequest()
-                missing.username = (credentials.username ?? "").isEmpty
-                missing.password = credentials.password == nil && !usernameOnly
-                if credentials.challengeResponse == nil { missing.challenge = lastStaticChallenge }
-                guard missing.isEmpty, let username = credentials.username else {
-                    return Outcome(problem: .needs(missing), log: "OpenVPN asks for \(missing.summary)")
-                }
-                // username-only configs are asked for a password too when openvpn put the
-                // question before this client said it understands username-only ones;
-                // "[[BLANK]]" is openvpn's marker for an empty password.
-                var password = credentials.password ?? "[[BLANK]]"
-                if let staticChallenge, let response = credentials.challengeResponse {
-                    if staticChallenge.flags & 2 != 0 {
-                        password += response
-                    } else {
-                        password = "SCRV1:\(Self.base64(password)):\(Self.base64(response))"
+                    username = issuedTo
+                    password = "CRV1::\(state)::\(credentials.challengeResponse ?? "")"
+                } else {
+                    lastStaticChallenge = staticChallenge.map {
+                        .init(text: Self.sanitized($0.text), echo: $0.flags & 1 != 0)
+                    }
+                    var missing = CredentialRequest()
+                    missing.username = (credentials.username ?? "").isEmpty
+                    missing.password = credentials.password == nil && !usernameOnly
+                    if credentials.challengeResponse == nil { missing.challenge = lastStaticChallenge }
+                    guard missing.isEmpty, let name = credentials.username else {
+                        return Outcome(problem: .needs(missing), log: "OpenVPN asks for \(missing.summary)")
+                    }
+                    username = name
+                    // username-only configs are asked for a password too when openvpn put the
+                    // question before this client said it understands username-only ones;
+                    // "[[BLANK]]" is openvpn's marker for an empty password.
+                    password = credentials.password ?? "[[BLANK]]"
+                    if let staticChallenge, let response = credentials.challengeResponse {
+                        if staticChallenge.flags & 2 != 0 {
+                            password += response
+                        } else {
+                            password = "SCRV1:\(Self.base64(password)):\(Self.base64(response))"
+                        }
                     }
                 }
-                return Outcome(commands: ["username \"Auth\" \(Self.quote(username))"] + Self.password(type: type, password))
+                guard let userCommand = Self.command("username", type: type, username) else {
+                    return Self.unsendable("username")
+                }
+                guard let passwordCommand = Self.command("password", type: type, password) else {
+                    return Self.unsendable("password (with the challenge response, if any)")
+                }
+                pendingPassword = passwordCommand
+                return Outcome(commands: [userCommand])
 
             default:
-                return Outcome(problem: .unsupported("OpenVPN asks for a “\(type)” \(what), which WG Client cannot answer."))
+                return Outcome(problem: .unsupported("OpenVPN asks for a “\(Self.sanitized(type, limit: 40))” \(Self.sanitized(what, limit: 40)), which WG Client cannot answer."))
             }
         }
 
@@ -420,9 +466,13 @@ final class OpenVPNManagement {
                 return Outcome(problem: .rejected(CredentialRequest(privateKeyPassphrase: true, rejected: .privateKeyPassphrase)),
                                log: "OpenVPN could not unlock the private key with the passphrase given")
             case "Auth":
-                if let reason, reason.hasPrefix("CRV1:"), let challenge = Self.dynamicChallenge(reason) {
-                    // A first factor accepted; the server wants a response to `challenge`.
+                if let reason, reason.hasPrefix("CRV1:") {
+                    // A first factor accepted; the server wants a response to a question.
                     // Answering takes a new connection, with the user's response.
+                    guard let challenge = Self.dynamicChallenge(reason) else {
+                        return Outcome(problem: .unsupported("The server sent a malformed challenge (its username or state is not usable)."),
+                                       log: "The server sent a malformed challenge; disconnecting")
+                    }
                     return Outcome(problem: .challenge(CredentialRequest(challenge: challenge)),
                                    log: "The server asks a further question to complete the login")
                 }
@@ -430,7 +480,7 @@ final class OpenVPNManagement {
                     return Outcome(log: "The server rejected the login for now and asks to try again later")
                 }
                 rejectionsSinceConnected += 1
-                let message = reason.flatMap { $0.isEmpty ? nil : $0 }
+                let message = reason.map { Self.sanitized($0) }.flatMap { $0.isEmpty ? nil : $0 }
                 if connected, rejectionsSinceConnected < 2 {
                     // Probably an expired auth token; openvpn asks again and gets the real credentials.
                     return Outcome(log: "The server rejected the login (\(message ?? "no reason given")); trying the credentials again")
@@ -442,32 +492,52 @@ final class OpenVPNManagement {
                 return Outcome(problem: .rejected(request),
                                log: "The server rejected the username or password" + (message.map { ": \($0)" } ?? ""))
             default:
-                return Outcome(problem: .unsupported("OpenVPN reports that the “\(type)” credentials were rejected."))
+                return Outcome(problem: .unsupported("OpenVPN reports that the “\(Self.sanitized(type, limit: 40))” credentials were rejected."))
             }
         }
 
-        /// `CRV1:<flags>:<state_id>:<username_base64>:<challenge_text>`
+        /// `CRV1:<flags>:<state_id>:<username_base64>:<challenge_text>`. The server chooses the
+        /// username and state, which go back on a command line: refused unless within
+        /// `CredentialLimits`.
         static func dynamicChallenge(_ reason: String) -> CredentialRequest.Challenge? {
             let parts = reason.split(separator: ":", maxSplits: 4, omittingEmptySubsequences: false)
-            guard parts.count == 5, parts[0] == "CRV1", !parts[2].isEmpty else { return nil }
+            guard parts.count == 5, parts[0] == "CRV1" else { return nil }
+            let state = String(parts[2])
+            guard CredentialLimits.isValidChallengeState(state),
+                  let data = Data(base64Encoded: String(parts[3])),
+                  let username = String(data: data, encoding: .utf8),
+                  !username.isEmpty, CredentialLimits.isValid(username) else { return nil }
             let flags = parts[1].split(separator: ",")
-            let username = Data(base64Encoded: String(parts[3])).map { String(decoding: $0, as: UTF8.self) }
-            return CredentialRequest.Challenge(text: String(parts[4]), echo: flags.contains("E"),
-                                               state: String(parts[2]), username: username)
+            return CredentialRequest.Challenge(text: sanitized(String(parts[4])), echo: flags.contains("E"),
+                                               state: state, username: username)
         }
 
-        /// The password command in its multi-line base64 form (management version 5+).
-        static func password(type: String, _ value: String) -> [String] {
-            let encoded = base64(value)
-            var lines = ["password \(quote(type))"]
-            var index = encoded.startIndex
-            while index < encoded.endIndex {
-                let end = encoded.index(index, offsetBy: 64, limitedBy: encoded.endIndex) ?? encoded.endIndex
-                lines.append(String(encoded[index..<end]))
-                index = end
+        /// `username "Auth" "<value>"` / `password "Auth" "<value>"`; nil if the value is
+        /// outside `CredentialLimits` (and so could be cut off or split into another command).
+        static func command(_ verb: String, type: String, _ value: String) -> String? {
+            guard CredentialLimits.isValid(value), CredentialLimits.isValid(type) else { return nil }
+            return "\(verb) \(quote(type)) \(quote(value))"
+        }
+
+        private static func unsendable(_ what: String) -> Outcome {
+            Outcome(problem: .unsupported("The \(what) is too long for OpenVPN (at most \(CredentialLimits.maxBytes) bytes) "
+                                          + "or contains a control character."),
+                    log: "Not sending the \(what) to OpenVPN: it is outside what one management command can carry")
+        }
+
+        /// A fixed description of a management `ERROR:` reply. openvpn echoes an unknown
+        /// command in it, so its text is not logged beyond a few known, harmless forms.
+        static func describe(error text: String) -> String {
+            for known in ["no username is currently needed", "no password is currently needed",
+                          "password too long", "entered, but we need one of type"] where text.contains(known) {
+                return known
             }
-            lines.append("END")
-            return lines
+            return text.hasPrefix("unknown command") ? "unknown command" : "unrecognized error"
+        }
+
+        /// Server or openvpn text for logs and prompts: no control characters, bounded length.
+        static func sanitized(_ text: String, limit: Int = 200) -> String {
+            String(String.UnicodeScalarView(text.unicodeScalars.filter { $0.value >= 0x20 && $0.value != 0x7F }).prefix(limit))
         }
 
         static func base64(_ text: String) -> String { Data(text.utf8).base64EncodedString() }

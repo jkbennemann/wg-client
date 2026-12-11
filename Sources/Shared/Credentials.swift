@@ -18,6 +18,9 @@ public struct CredentialRequest: Codable, Equatable {
     public var rejected: Rejection?
     /// The server's reason for rejecting the credentials, if it gave one.
     public var serverMessage: String?
+    /// `OpenVPNConfig.serverFingerprint` of the tunnel's config: credentials saved for
+    /// another one (the config was replaced, its server or CA changed) are not sent unasked.
+    public var serverFingerprint: String?
 
     public enum Rejection: String, Codable {
         /// Username or password (or the challenge response sent with them).
@@ -45,7 +48,9 @@ public struct CredentialRequest: Codable, Equatable {
     }
 
     public init(username: Bool = false, password: Bool = false, privateKeyPassphrase: Bool = false,
-                challenge: Challenge? = nil, rejected: Rejection? = nil, serverMessage: String? = nil) {
+                challenge: Challenge? = nil, rejected: Rejection? = nil, serverMessage: String? = nil,
+                serverFingerprint: String? = nil) {
+        self.serverFingerprint = serverFingerprint
         self.username = username
         self.password = password
         self.privateKeyPassphrase = privateKeyPassphrase
@@ -93,7 +98,9 @@ public struct CredentialRequest: Codable, Equatable {
 }
 
 /// Credentials sent with `up` for an OpenVPN tunnel. The helper keeps them in memory for
-/// the tunnel's lifetime (openvpn asks again on reconnects) and never writes them anywhere.
+/// the tunnel's lifetime (openvpn asks again on reconnects) and never writes them to disk.
+/// Passwords, passphrases and responses are never logged; openvpn logs the username
+/// (`MANAGEMENT: CMD 'username …'`) to the helper's log, which is root-only.
 public struct TunnelCredentials: Codable, Equatable {
     public var username: String?
     public var password: String?
@@ -111,13 +118,150 @@ public struct TunnelCredentials: Codable, Equatable {
         self.challengeState = challengeState
     }
 
-    /// Values openvpn's management protocol cannot carry: line breaks end a command, and a
-    /// NUL ends the string openvpn copies it into.
-    public var isTransmittable: Bool {
-        [username, password, privateKeyPassphrase, challengeResponse, challengeState].allSatisfy { value in
-            guard let value else { return true }
-            return !value.contains(where: { $0 == "\n" || $0 == "\r" || $0 == "\0" })
+    /// Why these cannot be sent to openvpn, or nil if they can (see `CredentialLimits`).
+    public var problem: String? {
+        let fields: [(String, String?)] = [("username", username), ("password", password),
+                                           ("private key passphrase", privateKeyPassphrase),
+                                           ("challenge response", challengeResponse)]
+        for (label, value) in fields {
+            if let reason = CredentialLimits.problem(with: value ?? "") { return "The \(label) \(reason)." }
         }
+        if let state = challengeState, !CredentialLimits.isValidChallengeState(state) {
+            return "The server's challenge is malformed."
+        }
+        return nil
+    }
+}
+
+/// What openvpn's management interface can carry. Each value goes out on one command line
+/// (`username "Auth" "…"`, `password "Auth" "…"`), which openvpn collects in a 1024-byte
+/// buffer: on overflow it empties the buffer and reads the rest of the line as a new
+/// command (command_line_add in manage.c), and it drops control characters silently. And
+/// it copies the value into a buffer of USER_PASS_LEN, 128 bytes in the bundled build (no
+/// PKCS#11; misc.h), cutting longer ones off without a word. So values are refused unless
+/// they fit both: at most 127 bytes, which escaped stays far below the line limit, and no
+/// control characters (C0, DEL).
+public enum CredentialLimits {
+    public static let maxBytes = 127
+
+    /// Why `value` cannot be sent, as the end of a sentence ("is too long …"); nil if it can.
+    public static func problem(with value: String) -> String? {
+        if value.utf8.count > maxBytes { return "is longer than OpenVPN accepts (\(maxBytes) bytes)" }
+        if value.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) {
+            return "contains a control character (such as a tab or line break), which OpenVPN cannot take"
+        }
+        return nil
+    }
+
+    public static func isValid(_ value: String) -> Bool { problem(with: value) == nil }
+
+    /// A CRV1 state id: opaque to the client, sent back inside the password
+    /// (`CRV1::<state>::<response>`), and without colons by the protocol. Printable ASCII
+    /// without quotes or backslashes, at most 64 bytes: a token, never anything to escape.
+    public static func isValidChallengeState(_ state: String) -> Bool {
+        !state.isEmpty && state.utf8.count <= 64
+            && state.unicodeScalars.allSatisfy { $0.value > 0x20 && $0.value < 0x7F && !":\"'\\".unicodeScalars.contains($0) }
+    }
+}
+
+/// Credentials the app keeps in the Keychain for a tunnel, with the fingerprint of the
+/// config they were entered for.
+public struct SavedCredentials: Codable, Equatable {
+    public var username: String?
+    public var password: String?
+    public var privateKeyPassphrase: String?
+    public var serverFingerprint: String?
+
+    public init(username: String? = nil, password: String? = nil, privateKeyPassphrase: String? = nil,
+                serverFingerprint: String? = nil) {
+        self.username = username
+        self.password = password
+        self.privateKeyPassphrase = privateKeyPassphrase
+        self.serverFingerprint = serverFingerprint
+    }
+}
+
+/// The app's side of connecting an OpenVPN tunnel that asks for credentials, without the
+/// UI: after each failed `up`, whether to retry with saved credentials or ask, and what to
+/// save once it connects.
+///
+/// Saved credentials are sent unasked only to the config they were saved for (same
+/// `serverFingerprint`); otherwise the user is asked, and told why. Rejected ones are
+/// dropped. Challenge responses are never saved.
+public struct SignInFlow {
+    public enum Step: Equatable {
+        case retry
+        case ask(fields: CredentialRequest, prefill: TunnelCredentials, note: String?, rememberDefault: Bool)
+    }
+
+    public private(set) var credentials: TunnelCredentials?
+    /// "Remember in Keychain", as last chosen in a prompt that offered it.
+    public private(set) var remember = false
+    private var triedSaved = false
+    private var fingerprint: String?
+
+    public init() {}
+
+    /// What to do after `up` failed with `needed`. `saved` is the Keychain item, if any;
+    /// `deleteSaved` drops it.
+    public mutating func next(after needed: CredentialsNeededError, saved: SavedCredentials?,
+                              deleteSaved: () -> Void) -> Step {
+        let request = needed.request
+        if let print = request.serverFingerprint { fingerprint = print }
+        var current = credentials ?? TunnelCredentials()
+        var note: String?
+        var askAll = false
+        if let rejected = request.rejected {
+            deleteSaved()
+            switch rejected {
+            case .credentials: current.password = nil
+            case .privateKeyPassphrase: current.privateKeyPassphrase = nil
+            }
+            current.challengeResponse = nil
+            current.challengeState = nil
+            note = needed.message
+            askAll = true
+        } else if let challenge = request.challenge, challenge.isDynamic {
+            note = "The server accepted the password and asks one more question to complete the login"
+                + (challenge.username.map { " (signing in as “\($0)”)." } ?? ".")
+        }
+        if !triedSaved, request.rejected == nil, let saved {
+            triedSaved = true
+            current.username = current.username ?? saved.username
+            if let print = saved.serverFingerprint, print == request.serverFingerprint {
+                current.password = current.password ?? saved.password
+                current.privateKeyPassphrase = current.privateKeyPassphrase ?? saved.privateKeyPassphrase
+                if request.missing(given: current).isEmpty {
+                    credentials = current
+                    return .retry
+                }
+            } else {
+                note = "This tunnel's server settings changed since its sign-in was saved. "
+                    + "Enter it again to use it with the new settings."
+                askAll = true
+            }
+        }
+        var fields = askAll ? request : request.missing(given: current)
+        if fields.isEmpty { fields = request }
+        return .ask(fields: fields, prefill: current, note: note, rememberDefault: triedSaved || remember)
+    }
+
+    /// The user answered a prompt for `fields`. A prompt that offered no "Remember in
+    /// Keychain" (a server's challenge alone) keeps the earlier choice.
+    public mutating func answered(_ answer: TunnelCredentials, remember: Bool, fields: CredentialRequest) {
+        credentials = answer
+        if fields.username || fields.password || fields.privateKeyPassphrase {
+            self.remember = remember
+        }
+    }
+
+    /// What to keep in the Keychain once the tunnel connected; nil for nothing.
+    public var toSave: SavedCredentials? {
+        guard remember, let credentials else { return nil }
+        let saved = SavedCredentials(username: credentials.username, password: credentials.password,
+                                     privateKeyPassphrase: credentials.privateKeyPassphrase,
+                                     serverFingerprint: fingerprint)
+        return saved.username == nil && saved.password == nil && saved.privateKeyPassphrase == nil ? nil : saved
     }
 }
 

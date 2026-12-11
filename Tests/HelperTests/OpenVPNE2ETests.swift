@@ -115,6 +115,22 @@ final class OpenVPNE2ETests: XCTestCase {
         _ = try connect(ovpn, given: credentials)
     }
 
+    func testHostileChallengeUsernameIsRefused() throws {
+        // The server's CRV1 challenge carries a 300-byte username ending in " verb 11 ;": it
+        // must end the attempt as malformed, and no management line may carry it.
+        let (run, result) = try start(config(extra: "auth-user-pass"),
+                                      given: TunnelCredentials(username: "mallory", password: "mallory pass"))
+        guard case .failure(let error) = result else { return XCTFail("expected the login to fail") }
+        XCTAssertFalse(error is CredentialsNeededError, "no prompt for a malformed challenge")
+        XCTAssertTrue(error.localizedDescription.contains("malformed"), error.localizedDescription)
+        XCTAssertFalse(run.process.isRunning)
+        let log = clientLog(run)
+        XCTAssertTrue(log.contains("e2e-state-2"), "the server did send the challenge")
+        let commands = log.components(separatedBy: "\n").filter { $0.contains("MANAGEMENT: CMD") }
+        XCTAssertFalse(commands.contains { $0.contains("AAAAAAAAAA") || $0.contains("verb") }, commands.joined(separator: "\n"))
+        XCTAssertTrue(commands.allSatisfy { $0.utf8.count < 200 })
+    }
+
     func testRuntimeQuestionWithoutAnswer() throws {
         // What the config check cannot foresee (an encrypted <pkcs12>, say) is reported when
         // openvpn asks: here the check is skipped to make openvpn ask for a password.
@@ -246,11 +262,13 @@ final class OpenVPNE2ETests: XCTestCase {
         try FileManager.default.createDirectory(atPath: runDir, withIntermediateDirectories: true)
         let configPath = runDir + "/openvpn.conf"
         // Servers written as looked-up addresses, as the helper does.
-        try parsed.runtimeConfig(resolvedHosts: OpenVPN.resolveHosts(parsed))
+        try parsed.runtimeConfig(resolvedHosts: OpenVPN.resolveHosts(parsed, deadline: 4))
             .write(toFile: configPath, atomically: true, encoding: .utf8)
         // The hook records each call's environment, as the helper's hook does in JSON.
         let hook = runDir + "/hook.sh"
-        try "#!/bin/sh\nenv > \"\(runDir)/$script_type.env\"\n".write(toFile: hook, atomically: true, encoding: .utf8)
+        // Written whole and renamed into place, so a check never reads a half-written file.
+        try "#!/bin/sh\nenv > \"\(runDir)/$script_type.env.tmp\" && mv \"\(runDir)/$script_type.env.tmp\" \"\(runDir)/$script_type.env\"\n"
+            .write(toFile: hook, atomically: true, encoding: .utf8)
         chmod(hook, 0o755)
         let managementPath = runDir + "/mgmt"
 

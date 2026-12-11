@@ -118,8 +118,13 @@ final class CredentialPolicyTests: XCTestCase {
                        "a password and the private key's passphrase")
         XCTAssertTrue(CredentialsNeededError(CredentialRequest(rejected: .credentials, serverMessage: "locked"))
             .message.contains("locked"))
-        XCTAssertFalse(TunnelCredentials(password: "a\nb").isTransmittable)
-        XCTAssertTrue(TunnelCredentials(password: #"a "b" \ c"#).isTransmittable)
+        XCTAssertNotNil(TunnelCredentials(password: "a\nb").problem)
+        XCTAssertNotNil(TunnelCredentials(password: "a\tb").problem)
+        XCTAssertNotNil(TunnelCredentials(username: "a\u{7F}").problem)
+        XCTAssertNotNil(TunnelCredentials(username: String(repeating: "u", count: 128)).problem)
+        XCTAssertNil(TunnelCredentials(username: String(repeating: "ü", count: 63), password: #"a "b" \ c"#).problem)
+        XCTAssertNotNil(TunnelCredentials(username: String(repeating: "ü", count: 64)).problem, "bytes, not characters")
+        XCTAssertNotNil(TunnelCredentials(challengeResponse: "1", challengeState: "a:b").problem)
     }
 
     func testIPCStaysCompatible() throws {

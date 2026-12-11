@@ -25,38 +25,89 @@ final class OpenVPNManagementTests: XCTestCase {
         XCTAssertEqual(Message.parse("ERROR: password too long"), .error("password too long"))
     }
 
-    func testAnswersPasswordsBase64EncodedAndUsernamesQuoted() {
-        var responder = Responder(credentials: TunnelCredentials(username: #"a "b" \c"#, password: "pw"),
-                                  usernameOnly: false, connected: false)
-        let outcome = responder.respond(to: .need(type: "Auth", what: "username/password", staticChallenge: nil))
-        XCTAssertEqual(outcome.commands, [#"username "Auth" "a \"b\" \\c""#, #"password "Auth""#, "cHc=", "END"])
-        XCTAssertNil(outcome.problem)
-        XCTAssertEqual(responder.answered, 1)
+    private let userPass = Message.need(type: "Auth", what: "username/password", staticChallenge: nil)
+    private let usernameAccepted = Message.success("'Auth' username entered, but not yet verified")
 
-        // Long values are split into lines openvpn reads (at most 1024 bytes each).
-        let long = Responder.password(type: "Private Key", String(repeating: "x", count: 200))
-        XCTAssertEqual(long.first, #"password "Private Key""#)
-        XCTAssertEqual(long.last, "END")
-        XCTAssertTrue(long.dropFirst().dropLast().allSatisfy { $0.count <= 64 })
-        XCTAssertEqual(Data(base64Encoded: long.dropFirst().dropLast().joined()), Data(String(repeating: "x", count: 200).utf8))
+    /// Answers `need`, then openvpn's acceptance of the username; all commands sent.
+    private func login(_ responder: inout Responder, _ need: Message) -> [String] {
+        responder.respond(to: need).commands + responder.respond(to: usernameAccepted).commands
+    }
+
+    /// The value of `password "<type>" "<value>"`, unescaped.
+    private func passwordValue(_ command: String) -> String? {
+        guard command.hasPrefix("password "), let open = command.dropFirst(9).firstIndex(of: " ") else { return nil }
+        let quoted = command[command.index(after: open)...]
+        guard quoted.hasPrefix("\""), quoted.hasSuffix("\"") else { return nil }
+        return String(quoted.dropFirst().dropLast())
+            .replacingOccurrences(of: "\\\"", with: "\"").replacingOccurrences(of: "\\\\", with: "\\")
+    }
+
+    func testPasswordFollowsTheAcceptedUsername() {
+        var responder = Responder(credentials: TunnelCredentials(username: #"a "b" \c"#, password: #"p "w" \x"#),
+                                  usernameOnly: false, connected: false)
+        // The username alone first: nothing openvpn did not ask for goes out yet.
+        let first = responder.respond(to: userPass)
+        XCTAssertEqual(first.commands, [#"username "Auth" "a \"b\" \\c""#])
+        XCTAssertNil(first.problem)
+        XCTAssertEqual(responder.answered, 1)
+        XCTAssertEqual(responder.respond(to: usernameAccepted).commands, [#"password "Auth" "p \"w\" \\x""#])
+        XCTAssertTrue(responder.respond(to: usernameAccepted).commands.isEmpty, "sent once")
+
+        // A refused username: no password, and a problem.
+        var refused = Responder(credentials: TunnelCredentials(username: "u", password: "p"), usernameOnly: false, connected: false)
+        _ = refused.respond(to: userPass)
+        let error = refused.respond(to: .error("no username is currently needed at this time"))
+        XCTAssertTrue(error.commands.isEmpty)
+        XCTAssertNotNil(error.problem)
+        XCTAssertTrue(refused.respond(to: usernameAccepted).commands.isEmpty)
     }
 
     func testStaticChallengeFormats() {
         let credentials = TunnelCredentials(username: "u", password: "bar", challengeResponse: "8675309")
         var scrv1 = Responder(credentials: credentials, usernameOnly: false, connected: false)
-        let packed = scrv1.respond(to: .need(type: "Auth", what: "username/password", staticChallenge: (1, "PIN")))
-        // The example from management-notes.txt: SCRV1:YmFy:ODY3NTMwOQ==
-        XCTAssertEqual(Data(base64Encoded: packed.commands[2]).map { String(decoding: $0, as: UTF8.self) },
-                       "SCRV1:YmFy:ODY3NTMwOQ==")
+        let packed = login(&scrv1, .need(type: "Auth", what: "username/password", staticChallenge: (1, "PIN")))
+        // The example from management-notes.txt.
+        XCTAssertEqual(passwordValue(packed[1]), "SCRV1:YmFy:ODY3NTMwOQ==")
         var concat = Responder(credentials: credentials, usernameOnly: false, connected: false)
-        let joined = concat.respond(to: .need(type: "Auth", what: "username/password", staticChallenge: (2, "PIN")))
-        XCTAssertEqual(Data(base64Encoded: joined.commands[2]).map { String(decoding: $0, as: UTF8.self) }, "bar8675309")
+        let joined = login(&concat, .need(type: "Auth", what: "username/password", staticChallenge: (2, "PIN")))
+        XCTAssertEqual(passwordValue(joined[1]), "bar8675309")
 
         var unanswered = Responder(credentials: TunnelCredentials(username: "u", password: "bar"),
                                    usernameOnly: false, connected: false)
         let missing = unanswered.respond(to: .need(type: "Auth", what: "username/password", staticChallenge: (0, "PIN")))
         XCTAssertEqual(missing.problem, .needs(CredentialRequest(challenge: .init(text: "PIN", echo: false))))
         XCTAssertTrue(missing.commands.isEmpty)
+    }
+
+    func testValuesBeyondTheLimitsAreNeverSent() {
+        // Whatever the source (a server's CRV1 username, an embedded block, a typed value),
+        // nothing goes out that is too long or holds a control character, so no command line
+        // can overflow openvpn's 1024-byte buffer into a second command.
+        let overlong = String(repeating: "A", count: 1008) + "\nverb 11 ;"
+        for credentials in [TunnelCredentials(username: overlong, password: "p"),
+                            TunnelCredentials(username: String(repeating: "\"", count: 128), password: "p"),
+                            TunnelCredentials(username: "u", password: String(repeating: "x", count: 128)),
+                            TunnelCredentials(username: "u\tv", password: "p"),
+                            TunnelCredentials(username: "u", password: "p\u{7F}")] {
+            var responder = Responder(credentials: credentials, usernameOnly: false, connected: false)
+            let commands = login(&responder, userPass)
+            XCTAssertTrue(commands.isEmpty, "\(commands)")
+            XCTAssertNotNil(responder.respond(to: userPass).problem)
+        }
+        var key = Responder(credentials: TunnelCredentials(privateKeyPassphrase: String(repeating: "k", count: 200)),
+                            usernameOnly: false, connected: false)
+        XCTAssertTrue(key.respond(to: .need(type: "Private Key", what: "password", staticChallenge: nil)).commands.isEmpty)
+        // SCRV1 packing can push a value over the limit; then nothing goes out either.
+        var packed = Responder(credentials: TunnelCredentials(username: "u", password: String(repeating: "p", count: 95),
+                                                             challengeResponse: "123456"),
+                               usernameOnly: false, connected: false)
+        XCTAssertTrue(login(&packed, .need(type: "Auth", what: "username/password", staticChallenge: (0, "PIN"))).isEmpty)
+
+        // The longest values allowed stay far below the line buffer, even fully escaped.
+        let longest = String(repeating: "\"", count: CredentialLimits.maxBytes)
+        let command = Responder.command("password", type: "Private Key", longest)
+        XCTAssertNotNil(command)
+        XCTAssertLessThan(command!.utf8.count + 1, 1024)
     }
 
     func testMissingAnswersAreProblems() {
@@ -76,8 +127,8 @@ final class OpenVPNManagementTests: XCTestCase {
         XCTAssertEqual(responder.respond(to: .need(type: "Auth", what: "username", staticChallenge: nil)).commands,
                        [#"username "Auth" "u""#])
         // Asked before the version handshake, openvpn wants a password too: an empty one.
-        let both = responder.respond(to: .need(type: "Auth", what: "username/password", staticChallenge: nil))
-        XCTAssertEqual(Data(base64Encoded: both.commands[2]).map { String(decoding: $0, as: UTF8.self) }, "[[BLANK]]")
+        let both = login(&responder, userPass)
+        XCTAssertEqual(passwordValue(both[1]), "[[BLANK]]")
     }
 
     func testRejections() {
@@ -90,10 +141,14 @@ final class OpenVPNManagementTests: XCTestCase {
                        .rejected(CredentialRequest(privateKeyPassphrase: true, rejected: .privateKeyPassphrase)))
         XCTAssertNil(connecting.respond(to: .verificationFailed(type: "Auth", reason: "TEMP try later")).problem)
 
-        // openvpn's fatal error for an undecodable key counts as a wrong passphrase once one was sent.
+        // openvpn's fatal error for an undecodable key counts as a wrong passphrase once one
+        // was sent, and only that exact message (no server text can make it up).
         let fatal = Message.fatal("Error: private key password verification failed")
         var noKey = Responder(credentials: TunnelCredentials(privateKeyPassphrase: "k"), usernameOnly: false, connected: false)
         XCTAssertNil(noKey.respond(to: fatal).problem)
+        _ = noKey.respond(to: .need(type: "Private Key", what: "password", staticChallenge: nil))
+        XCTAssertNil(noKey.respond(to: .fatal("Options error: Error: private key password verification failed")).problem)
+        XCTAssertNil(noKey.respond(to: .fatal("AUTH: Error: private key password verification failed!")).problem)
         _ = noKey.respond(to: .need(type: "Private Key", what: "password", staticChallenge: nil))
         XCTAssertEqual(noKey.respond(to: fatal).problem,
                        .rejected(CredentialRequest(privateKeyPassphrase: true, rejected: .privateKeyPassphrase)))
@@ -117,12 +172,55 @@ final class OpenVPNManagementTests: XCTestCase {
         var responder = Responder(credentials: TunnelCredentials(username: "cr1", password: "p", challengeResponse: "8675309",
                                                                  challengeState: "Om01u7Fh4LrGBS7uh0SWmzwabUiGiW6l"),
                                   usernameOnly: false, connected: false)
-        let first = responder.respond(to: .need(type: "Auth", what: "username/password", staticChallenge: nil))
-        XCTAssertEqual(Data(base64Encoded: first.commands[2]).map { String(decoding: $0, as: UTF8.self) },
-                       "CRV1::Om01u7Fh4LrGBS7uh0SWmzwabUiGiW6l::8675309")
+        let first = login(&responder, userPass)
+        XCTAssertEqual(first[0], #"username "Auth" "cr1""#)
+        XCTAssertEqual(passwordValue(first[1]), "CRV1::Om01u7Fh4LrGBS7uh0SWmzwabUiGiW6l::8675309")
         // Later questions (a reconnect) get the password; the response was for one login.
-        let later = responder.respond(to: .need(type: "Auth", what: "username/password", staticChallenge: nil))
-        XCTAssertEqual(later.commands[2], "cA==")
+        let later = login(&responder, userPass)
+        XCTAssertEqual(passwordValue(later[1]), "p")
+
+        // The server picks the username and state that go back on a command line: an
+        // overlong or odd one makes the challenge malformed, never a command.
+        let overlong = Data((String(repeating: "A", count: 1008) + "\nverb 11 ;").utf8).base64EncodedString()
+        XCTAssertNil(Responder.dynamicChallenge("CRV1:R,E:s1:\(overlong):Code?"))
+        XCTAssertNil(Responder.dynamicChallenge("CRV1:R,E:s1:\(Data("a\tb".utf8).base64EncodedString()):Code?"))
+        XCTAssertNil(Responder.dynamicChallenge("CRV1:R,E:\(String(repeating: "s", count: 65)):Y3Ix:Code?"))
+        XCTAssertNil(Responder.dynamicChallenge("CRV1:R,E:s\"1:Y3Ix:Code?"))
+        var malformed = Responder(credentials: TunnelCredentials(username: "u", password: "p"), usernameOnly: false, connected: false)
+        let outcome = malformed.respond(to: .verificationFailed(type: "Auth", reason: "CRV1:R,E:s1:\(overlong):Code?"))
+        if case .unsupported? = outcome.problem {} else { XCTFail("a malformed challenge ends the attempt") }
+        XCTAssertTrue(outcome.commands.isEmpty)
+    }
+
+    func testErrorsAreNotLoggedVerbatim() {
+        // openvpn echoes an unknown command in its ERROR reply.
+        var responder = Responder(credentials: TunnelCredentials(), usernameOnly: false, connected: false)
+        let outcome = responder.respond(to: .error("unknown command [s3cret], enter 'help' for more options"))
+        XCTAssertFalse(outcome.log?.contains("s3cret") ?? false)
+        XCTAssertEqual(Responder.describe(error: "password too long"), "password too long")
+        XCTAssertEqual(Responder.sanitized("a\u{1B}[31mb\nc", limit: 4), "a[31")
+    }
+
+    func testCloseNeverTouchesAReusedDescriptor() throws {
+        // The reader closes the socket when openvpn hangs up; a close() after that must not
+        // shut down whatever now has the same descriptor number.
+        var pair: [Int32] = [0, 0]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair), 0)
+        let management = OpenVPNManagement(socketPath: "/nonexistent", credentials: TunnelCredentials())
+        management.attach(pair[0])
+        management.start()
+        Darwin.close(pair[1])  // openvpn goes away
+        management.drain(timeout: 2)
+        var reused: [Int32] = [0, 0]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &reused), 0)
+        defer { Darwin.close(reused[0]); Darwin.close(reused[1]) }
+        management.close()
+        // Still usable both ways, whether or not it got the old number.
+        XCTAssertEqual(send(reused[0], "x", 1, 0), 1)
+        var byte: UInt8 = 0
+        XCTAssertEqual(recv(reused[1], &byte, 1, 0), 1)
+        XCTAssertEqual(send(reused[1], "y", 1, 0), 1)
+        XCTAssertEqual(recv(reused[0], &byte, 1, 0), 1)
     }
 
     func testCredentialCheckBeforeStarting() throws {

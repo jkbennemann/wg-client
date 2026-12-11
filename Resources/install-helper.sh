@@ -43,5 +43,12 @@ for f in "$DEST/wireguard-client-helper" "$DEST/wireguard-go" "$DEST/openvpn" "/
     xattr -d com.apple.quarantine "$f" 2>/dev/null || true
 done
 
+# The helper's log is root-only (openvpn logs usernames to it; the app reads it through the
+# helper). launchd would create it world-readable, and an older install left it so.
+LOG="/var/log/wg-client-helper.log"
+touch "$LOG"
+chown root:wheel "$LOG"
+chmod 600 "$LOG"
+
 launchctl bootstrap system "/Library/LaunchDaemons/$LABEL.plist"
 echo "Helper installed."

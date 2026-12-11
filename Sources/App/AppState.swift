@@ -90,46 +90,16 @@ final class TunnelController {
     /// user cancels. Saved credentials are tried first and silently; ones the server or key
     /// rejects are dropped from the keychain and asked for again. Runs on `queue`.
     private func connect(_ name: String) throws {
-        var credentials: TunnelCredentials?
-        var triedSaved = false
-        var remember = false
+        var flow = SignInFlow()
         while true {
             do {
-                try HelperClient.up(name, credentials: credentials)
-                if remember, let credentials { CredentialStore.save(credentials, for: name) }
+                try HelperClient.up(name, credentials: flow.credentials)
+                if let saved = flow.toSave { CredentialStore.save(saved, for: name) }
                 return
             } catch let needed as CredentialsNeededError {
-                let request = needed.request
-                var current = credentials ?? TunnelCredentials()
-                var note: String?
-                if let rejected = request.rejected {
-                    CredentialStore.delete(name)
-                    switch rejected {
-                    case .credentials: current.password = nil
-                    case .privateKeyPassphrase: current.privateKeyPassphrase = nil
-                    }
-                    current.challengeResponse = nil
-                    current.challengeState = nil
-                    note = needed.message
-                } else if request.challenge?.isDynamic == true {
-                    note = "The server accepted the password and asks one more question to complete the login."
-                }
-                if !triedSaved, request.rejected == nil, let saved = CredentialStore.load(name) {
-                    triedSaved = true
-                    current.username = current.username ?? saved.username
-                    current.password = current.password ?? saved.password
-                    current.privateKeyPassphrase = current.privateKeyPassphrase ?? saved.privateKeyPassphrase
-                    if request.missing(given: current).isEmpty {
-                        credentials = current
-                        continue
-                    }
-                }
-                // After a rejection everything asked for is shown again (the username filled
-                // in); otherwise only what is still missing.
-                var fields = request.rejected != nil ? request : request.missing(given: current)
-                if fields.isEmpty { fields = request }
-                let prefill = current
-                let rememberDefault = triedSaved || remember
+                let step = flow.next(after: needed, saved: CredentialStore.load(name),
+                                     deleteSaved: { CredentialStore.delete(name) })
+                guard case let .ask(fields, prefill, note, rememberDefault) = step else { continue }
                 var answer: CredentialAnswer?
                 DispatchQueue.main.sync {
                     state.busyLabel = "Waiting for sign-in…"
@@ -137,8 +107,7 @@ final class TunnelController {
                     state.busyLabel = "Activating \(name)…"
                 }
                 guard let answer else { throw Cancelled() }
-                credentials = answer.credentials
-                remember = answer.remember
+                flow.answered(answer.credentials, remember: answer.remember, fields: fields)
             }
         }
     }
@@ -213,6 +182,9 @@ final class TunnelController {
             var errorMessage: String?
             do {
                 try HelperClient.setConfig(name, config: config)
+                // Saved credentials belong to the config they were entered for; a changed one
+                // (its server, its CA) must not get them unasked.
+                CredentialStore.delete(name)
             } catch {
                 errorMessage = error.localizedDescription
             }
@@ -247,6 +219,9 @@ final class TunnelController {
                     let kind = TunnelKind.detect(fileName: url.lastPathComponent, text: text)
                     try kind.validate(text)
                     try HelperClient.importTunnel(name: name, config: text, kind: kind)
+                    // An import may replace a tunnel of the same name: its saved credentials
+                    // must not go to the new config's server.
+                    CredentialStore.delete(name)
                 } catch {
                     errors.append("\(url.lastPathComponent): \(error.localizedDescription)")
                 }

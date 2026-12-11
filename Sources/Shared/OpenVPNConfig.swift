@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 /// An OpenVPN client config (`.ovpn`), validated for running under the root helper.
 ///
@@ -72,6 +73,8 @@ public struct OpenVPNConfig {
     static let maxLineLength = 250
     /// openvpn reads at most MAX_PARMS (16) tokens per line and drops the rest silently.
     static let maxTokens = 15
+    /// Distinct `remote` and proxy hosts a config may name.
+    public static let maxConnectHosts = 32
 
     // MARK: - Option policy
 
@@ -165,6 +168,12 @@ public struct OpenVPNConfig {
         guard !config.remotes.isEmpty else {
             throw ConfigError("The config names no server (no “remote” line)")
         }
+        // Each name is looked up when connecting (OpenVPN.resolveHosts), and every address of
+        // a listed server is let through "Block Traffic Outside the Tunnel".
+        guard config.connectHosts.count <= maxConnectHosts else {
+            throw ConfigError("The config names \(config.connectHosts.count) different servers; "
+                + "at most \(maxConnectHosts) are supported")
+        }
         if config.staticChallenge != nil, case .usernameOnly? = config.auth {
             throw ConfigError("“static-challenge” cannot be combined with “auth-user-pass username-only”")
         }
@@ -219,7 +228,7 @@ public struct OpenVPNConfig {
                         throw ConfigError("<\(tag)> is empty (line \(lineNumber))")
                     }
                     if !embedded.contains(tag) { embedded.append(tag) }
-                    noteCredentials(inBlock: tag, lines: content)
+                    try noteCredentials(inBlock: tag, lines: content, lineNumber: lineNumber)
                     items.append(.block(name: tag, lines: content))
                 }
                 continue
@@ -378,12 +387,21 @@ public struct OpenVPNConfig {
         return .option(name: name, args: args)
     }
 
-    private mutating func noteCredentials(inBlock tag: String, lines: [String]) {
+    private mutating func noteCredentials(inBlock tag: String, lines: [String], lineNumber: Int) throws {
         switch tag {
         case "auth-user-pass":
             // As openvpn reads it: the username is the first line, the password the second;
             // without a password openvpn asks for one.
             let password = lines.count > 1 && !lines[1].isEmpty ? lines[1] : nil
+            // The helper sends both over openvpn's management interface (see CredentialLimits).
+            for (label, value) in [("username", lines[0]), ("password", password ?? "")] {
+                if let reason = CredentialLimits.problem(with: value) {
+                    throw ConfigError("The \(label) in <auth-user-pass> (line \(lineNumber)) \(reason)")
+                }
+            }
+            guard !lines[0].isEmpty else {
+                throw ConfigError("<auth-user-pass> has no username on its first line (line \(lineNumber))")
+            }
             auth = .embedded(username: lines[0], password: password)
         case "key":
             // PKCS#8 ("BEGIN ENCRYPTED PRIVATE KEY") and the traditional PEM header
@@ -416,6 +434,43 @@ public struct OpenVPNConfig {
         if auth != nil { request.challenge = staticChallenge }
         return request
     }
+
+    /// Identifies the server(s) this config connects to and trusts: its remotes and proxies,
+    /// how it verifies the server (`verify-x509-name`, `remote-cert-tls`, pinned
+    /// fingerprints) and the keys it trusts (`<ca>`, `<peer-fingerprint>`, `<tls-auth>`,
+    /// `<tls-crypt>`, `<tls-crypt-v2>`, `<pkcs12>`, which can hold the CA). A SHA-256 over
+    /// those options and blocks in order; the client's own certificate and key and other
+    /// options do not count. Saved credentials are only sent unasked while it is unchanged.
+    public var serverFingerprint: String {
+        var hash = SHA256()
+        func feed(_ items: [Item]) {
+            for item in items {
+                switch item {
+                case let .option(name, args) where Self.fingerprintOptions.contains(name):
+                    hash.update(data: Data((["o", name] + args).joined(separator: "\u{1F}").utf8 + [0x1E]))
+                case let .block(name, lines) where Self.fingerprintBlocks.contains(name):
+                    hash.update(data: Data((["b", name] + lines).joined(separator: "\u{1F}").utf8 + [0x1E]))
+                case .connection(let inner):
+                    hash.update(data: Data("c{".utf8))
+                    feed(inner)
+                    hash.update(data: Data("}".utf8))
+                default:
+                    break
+                }
+            }
+        }
+        feed(items)
+        return hash.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    static let fingerprintOptions: Set<String> = [
+        "remote", "proto", "port", "rport", "http-proxy", "socks-proxy", "verify-x509-name",
+        "remote-cert-tls", "remote-cert-ku", "remote-cert-eku", "ns-cert-type", "verify-hash",
+        "peer-fingerprint",
+    ]
+    static let fingerprintBlocks: Set<String> = [
+        "ca", "peer-fingerprint", "tls-auth", "tls-crypt", "tls-crypt-v2", "pkcs12",
+    ]
 
     /// `auth-user-pass username-only`: openvpn sends a username and no password.
     public var asksUsernameOnly: Bool {

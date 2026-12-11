@@ -155,8 +155,8 @@ users an admin prompt.
    rejects it with pf (TCP reset, UDP port-unreachable) so apps reconnect through
    the tunnel within seconds; the local subnet, multicast, DHCP and the endpoint
    stay reachable. This applies to OpenVPN tunnels too, when the server takes over
-   the default route (`redirect-gateway`, IPv4 and/or IPv6); see [OpenVPN](#openvpn). Off, those connections keep running outside the tunnel until
-   they close. Either way the helper adds a default route scoped to the physical
+   the default route (`redirect-gateway`, IPv4 and/or IPv6); see [OpenVPN](#openvpn).
+   Off, those connections keep running outside the tunnel until they close. Either way the helper adds a default route scoped to the physical
    interface: without it, macOS drops such packets as unroutable and apps hang for
    20–30 s after connecting.
 
@@ -256,7 +256,8 @@ connect, and `openvpn` only ever reads a copy rewritten from the vetted options:
 - Unknown options are refused. `setenv opt` and `ignore-unknown-option` work as in
   OpenVPN.
 - Only routed tunnels (`dev tun`) work; macOS has no TAP devices.
-- `verb` is capped at 4: higher levels log key material, and the log is readable.
+- `verb` is capped at 4: higher levels log key material.
+- At most 32 different server names (`remote`, proxies).
 - `auth-user-pass` and `askpass` work without a file name (WG Client asks, see below)
   or embedded (`<auth-user-pass>`: username, then password, one per line); pointing them
   at a file is refused.
@@ -266,16 +267,25 @@ entered (`auth-user-pass` without credentials, an `<auth-user-pass>` block with 
 username, an encrypted private key or bare `askpass`, a `static-challenge`), connecting
 shows a sign-in prompt with a field for each. **Remember in Keychain** stores username,
 password and passphrase in your login keychain (one item per tunnel, kept in step when
-the tunnel is renamed or deleted), and later connects use them without asking; if the
-server or the key rejects them, the item is deleted and the prompt comes back. Challenge
-responses (one-time codes) are never stored. A further question the server asks after
-the password (OpenVPN's dynamic challenge, `CRV1`) is shown as a second prompt.
+the tunnel is renamed or deleted), and later connects use them without asking, as long
+as the tunnel's server settings are the ones they were entered for: the item records a
+fingerprint of the config's servers, CA and server checks (`remote`, proxies,
+`verify-x509-name`, `<ca>`, `<tls-crypt>`, …), and if those changed the prompt comes
+back and says so. Importing a config under the same name or editing it deletes the
+item. If the server or the key rejects saved credentials, the item is deleted and the
+prompt comes back. Challenge responses (one-time codes) are never stored. A further
+question the server asks after the password (OpenVPN's dynamic challenge, `CRV1`) is
+shown as a second prompt.
 
 The helper runs openvpn with its management interface on a unix socket in its
 root-only state directory (`--management-query-passwords`) and answers openvpn's
-questions from what was entered, held in memory only: never written to disk or logged.
-Credentials embedded in the config are answered the same way, so the copy of the config
-openvpn reads holds no password. openvpn asks again on reconnects (`auth-nocache`, an
+questions from what was entered, held in memory only and never written to disk.
+Passwords, passphrases and challenge responses are never logged; the username can
+appear in the helper's log (openvpn logs the command that sends it), which is readable
+by root only. Credentials embedded in the config are answered the same way, so the copy
+of the config openvpn reads holds no password. Usernames, passwords, passphrases and
+responses are limited to 127 bytes without control characters (tabs, line breaks):
+openvpn cuts longer values off, and each goes to openvpn as one command line. openvpn asks again on reconnects (`auth-nocache`, an
 expired auth token, a restart) and gets the same answers. After an update or restart
 of the helper while connected, those answers are gone: if openvpn asks again then, the
 tunnel is disconnected (with a line in the log) instead of waiting.
@@ -288,21 +298,27 @@ own in the SystemConfiguration dynamic store, like OpenVPN's own macOS script us
 sends only lookups in those domains to the VPN's server, everything else stays with
 your network's resolvers, and the pushed search domains are added to your network's.
 Of several `dns server` entries the first macOS can use as plain DNS is taken (not DNS
-over TLS/HTTPS, required DNSSEC or a port other than 53).
+over TLS/HTTPS, required DNSSEC or a port other than 53). That the resolver takes
+effect this way was checked on macOS 27.2 with `scripts/dev/split-dns-lab.sh`; split
+DNS has not been tried against a live OpenVPN server.
 
 **Servers are looked up when connecting.** The helper resolves every `remote` (and
-proxy) host name before starting openvpn and gives it the addresses instead (all of a
-name's addresses, in order, or one `<connection>` block per address; `udp4`/`tcp6`
-and the like keep only their family). With **Block Traffic Outside the Tunnel** on and
-a server that takes over the default route, exactly those addresses, plus the one
-openvpn is connected to, stay reachable outside the tunnel, so openvpn can reconnect
+proxy) host name before starting openvpn, all at once and for at most 4 seconds, and
+gives openvpn the addresses instead (up to 4 per name and 48 in all, in order, or one
+`<connection>` block per address; `udp4`/`tcp6` and the like keep only their family).
+A name that does not resolve in time is left to openvpn. With **Block Traffic Outside
+the Tunnel** on and a server that takes over the default route, exactly those
+addresses, plus the one openvpn is connected to, stay reachable outside the tunnel:
+every server a config lists is let through by address. So openvpn can reconnect
 (after a network change or `ping-restart`) to any of its servers without needing DNS,
 which the rules block on the physical network. The same holds with the setting off,
 where openvpn's own lookups of a server during a reconnect would otherwise go into the
 tunnel that is down. A server whose address changes is picked up on the next connect;
 `remote-random` now picks among addresses, and `remote-random-hostname` is applied
 once, when connecting. A tunnel connected by an older helper is left without rules
-until it is reconnected.
+until it is reconnected. A server left to openvpn by name cannot be reconnected to while
+the rules block DNS. Blocking for OpenVPN is covered by unit tests of the rules and
+addresses only; it has not been tried against a live full-tunnel OpenVPN server.
 Connecting waits up to 20 s for the server; the log (**View Log**) has OpenVPN's
 own output. A switch from or to an OpenVPN tunnel stops the old tunnel first
 instead of handing over.
@@ -353,8 +369,10 @@ Then drag the app to the Trash.
 
 ## Troubleshooting
 
-- Helper log: **View Log** in the menu-bar menu or the ••• menu in Manage Tunnels
-  (or read `/var/log/wg-client-helper.log` directly; it includes wireguard-go output)
+- Helper log: **View Log** in the menu-bar menu or the ••• menu in Manage Tunnels. The
+  file, `/var/log/wg-client-helper.log`, is readable by root only (it can hold OpenVPN
+  usernames), so reading it directly needs `sudo`; it includes wireguard-go and openvpn
+  output
 - Helper status: `sudo launchctl print system/com.github.jkbennemann.wg-client.helper`
 - Live tunnel state: the active `utun` shows up in `ifconfig`; the UAPI socket
   lives at `/var/run/wireguard/<utun>.sock`
@@ -444,4 +462,5 @@ list optimistically before the helper round-trip completes.
 - OpenVPN: only one `dns server` entry is used, so a server that sends different
   domains to different DNS servers gets the first usable one for its domains. Smart
   cards and hardware tokens (PKCS#11), `management-external-key` and proxy credentials
-  are not supported, and passwords are limited to 127 characters (OpenVPN's own limit).
+  are not supported, and usernames, passwords and passphrases are limited to 127 bytes
+  (OpenVPN's own limit) without control characters.

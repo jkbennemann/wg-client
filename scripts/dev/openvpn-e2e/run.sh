@@ -82,6 +82,14 @@ bob)
         exit 1
     fi
     [ "$password" = "CRV1::e2e-state-1::777888" ] && exit 0 ;;
+mallory)
+    # A hostile server: its challenge names a username far past what one management
+    # command line carries, ending in a command of its own.
+    if [ "$password" = "mallory pass" ]; then
+        name="$(printf '%0300d' 0 | tr 0 A) verb 11 ;"
+        printf 'CRV1:R,E:e2e-state-2:%s:Enter the code' "$(printf '%s' "$name" | /usr/bin/base64)" \
+            > "$auth_failed_reason_file"
+    fi ;;
 esac
 exit 1
 SH

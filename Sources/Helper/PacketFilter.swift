@@ -19,7 +19,8 @@ enum PacketFilter {
         let ifaces = Array(Set(defaults.map(\.iface))).sorted()
         let direct = ifaces.flatMap(NetworkSetup.attachedNetworks)
             + ["169.254.0.0/16", "224.0.0.0/4", "255.255.255.255", "fe80::/10", "ff00::/8"]
-            + endpoints
+            // Only plain addresses reach the rule text, wherever they came from.
+            + endpoints.filter(isPlainAddress)
         var rules = ["table <wg_direct> const { \(direct.joined(separator: ", ")) }"]
         for route in defaults {
             let (icmp, dhcpClientPort) = route.family == "inet6" ? ("ipv6-icmp", 546) : ("icmp", 68)
@@ -32,6 +33,12 @@ enum PacketFilter {
             ]
         }
         return rules.joined(separator: "\n") + "\n"
+    }
+
+    static func isPlainAddress(_ value: String) -> Bool {
+        var v4 = in_addr()
+        var v6 = in6_addr()
+        return inet_pton(AF_INET, value, &v4) == 1 || inet_pton(AF_INET6, value, &v6) == 1
     }
 
     /// Replaces the anchor's rules; returns whether pf accepted them.

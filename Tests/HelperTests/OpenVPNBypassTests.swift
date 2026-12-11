@@ -109,3 +109,56 @@ final class OpenVPNBypassTests: XCTestCase {
         XCTAssertNil(session.endpoints, "no rules for a tunnel an older helper started")
     }
 }
+
+/// Looking up servers: bounded in time and in addresses (`OpenVPN.resolveHosts`).
+final class ServerLookUpTests: XCTestCase {
+    private func config(_ remotes: [String]) throws -> OpenVPNConfig {
+        try OpenVPNConfig.parse("client\ndev tun\n" + remotes.map { "remote \($0) 1194" }.joined(separator: "\n") + "\n")
+    }
+
+    func testOneDeadlineForAllNames() throws {
+        let names = (1...20).map { "slow\($0).example.test" } + ["fast.example.test"]
+        let start = Date()
+        let resolved = OpenVPN.resolveHosts(try config(names), deadline: 0.5) { name in
+            if name.hasPrefix("slow") { Thread.sleep(forTimeInterval: 3) }
+            return ["192.0.2.\(name.count)"]
+        }
+        // In parallel, so not 20 × 3 s; the slow ones are left to openvpn as names.
+        XCTAssertLessThan(Date().timeIntervalSince(start), 2)
+        XCTAssertEqual(Array(resolved.keys), ["fast.example.test"])
+    }
+
+    func testAddressBudget() throws {
+        let names = (1...20).map { "s\($0).example.test" }
+        let resolved = OpenVPN.resolveHosts(try config(names + ["198.51.100.1"]), deadline: 2) { name in
+            (1...10).map { "10.0.\(name.count).\($0)" } + ["not-an-address"]
+        }
+        XCTAssertTrue(resolved.values.allSatisfy { $0.count <= OpenVPN.maxAddressesPerHost })
+        XCTAssertTrue(resolved.values.joined().allSatisfy { !$0.contains("not") })
+        // The numeric remote counts against the budget too.
+        XCTAssertLessThanOrEqual(resolved.values.map(\.count).reduce(0, +) + 1, OpenVPN.maxAddresses)
+    }
+
+    func testHookAddressesAreValidated() {
+        var vars = ["dev": "utun6", "trusted_ip": "198.51.100.7 } pass all {", "trusted_port": "1194"]
+        XCTAssertNil(OpenVPN.connection(from: vars)?.serverAddress)
+        vars["trusted_ip"] = nil
+        vars["trusted_ip6"] = "2001:db8::7"
+        XCTAssertEqual(OpenVPN.connection(from: vars)?.serverAddress, "2001:db8::7")
+        let rules = PacketFilter.bypassRules(defaults: [.init(family: "inet", iface: "en0", gateway: "192.168.2.1")],
+                                             endpoints: ["198.51.100.7", "1.2.3.4 } pass all {"])
+        XCTAssertFalse(rules.contains("pass all"))
+        XCTAssertTrue(rules.contains("198.51.100.7"))
+    }
+
+    func testCredentialsNeededCarryTheFingerprint() throws {
+        let config = try OpenVPNConfig.parse("client\ndev tun\nremote a.test\nauth-user-pass\n")
+        XCTAssertThrowsError(try Engine.credentials(for: config, given: nil)) { error in
+            let bound = Engine.binding(error as! CredentialsNeededError, to: config)
+            XCTAssertEqual(bound.request.serverFingerprint, config.serverFingerprint)
+        }
+        // Values outside the limits are refused before anything starts, whichever side they came from.
+        XCTAssertThrowsError(try Engine.credentials(for: config, given: TunnelCredentials(
+            username: String(repeating: "A", count: 1008) + "\nverb 11 ;", password: "p")))
+    }
+}

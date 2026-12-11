@@ -26,6 +26,7 @@ if CommandLine.arguments.count > 1, CommandLine.arguments[1] == "--reset-connect
 
 // Before this run logs anything, so no startup line can land between the trim's read
 // and its truncate; later trims run on a timer.
+secureLog()
 trimLog()
 
 let engine = Engine()
@@ -67,6 +68,16 @@ func readLogTail(maxBytes: UInt64 = 256 * 1024) -> String {
     return String(decoding: data, as: UTF8.self)
 }
 
+/// The log is root-only: openvpn writes usernames and server challenge text to it
+/// (`MANAGEMENT: CMD 'username …'`, `AUTH_FAILED,CRV1:…`). launchd creates it with its
+/// default mode (world-readable) and keeps writing through its open descriptor, so the mode
+/// is set here, on every start and trim; install-helper.sh creates it 0600 to begin with.
+/// The app reads it through the helper (`log`).
+func secureLog() {
+    chown(IPC.logPath, 0, 0)
+    chmod(IPC.logPath, 0o600)
+}
+
 /// launchd appends the helper's (and wireguard-go's) output to the log file forever.
 /// Once it passes `limit`, keep only the newest `keep` bytes. Every writer has the file
 /// open with O_APPEND, so truncating in place is safe: their next line lands at the new end.
@@ -81,6 +92,7 @@ func trimLog(limit: UInt64 = 4 * 1024 * 1024, keep: UInt64 = 1024 * 1024) {
     }
     try? handle.truncate(atOffset: 0)
     try? handle.write(contentsOf: kept)
+    secureLog()
     log("Trimmed log from \(size / 1024) KiB to the newest \(kept.count / 1024) KiB")
 }
 

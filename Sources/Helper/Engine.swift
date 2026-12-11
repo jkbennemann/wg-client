@@ -218,6 +218,9 @@ final class Engine {
             }
         }
 
+        // Watched before the rules go up: wireguard-go dying from here on is cleaned up
+        // once the state below is saved (the handler waits for the lock).
+        watchForExit(pid: process.processIdentifier)
         // Only now that the tunnel owns the default route: strict rules loaded earlier
         // would block the physical network's ordinary traffic.
         enforceBypassPolicy(&bypass, families: NetworkSetup.fullTunnelFamilies(networks: networks),
@@ -238,7 +241,6 @@ final class Engine {
         )
         save(state)
         child = process
-        watchForExit(pid: process.processIdentifier)
         // Connections opened before this (direct, or through the previous tunnel) can't
         // carry traffic anymore; let apps that listen for network changes drop them.
         NetworkMonitor.announceChange()
@@ -327,17 +329,25 @@ final class Engine {
             return (config, try Self.credentials(for: config, given: given))
         } catch let needed as CredentialsNeededError {
             log("\(name) needs \(needed.request.summary) to connect; asking")
-            throw needed
+            throw Self.binding(needed, to: config)
         }
+    }
+
+    /// `needed` with the config's server fingerprint, so the app sends saved credentials
+    /// unasked only to the config they were saved for.
+    static func binding(_ needed: CredentialsNeededError, to config: OpenVPNConfig) -> CredentialsNeededError {
+        var request = needed.request
+        request.serverFingerprint = config.serverFingerprint
+        return CredentialsNeededError(request, message: needed.message)
     }
 
     /// The credentials openvpn will be answered with, or `CredentialsNeededError` for what
     /// the config asks for and neither it nor `given` provides.
+    /// Every value is checked after merging, whichever side it came from: it goes out on a
+    /// management command line (see `CredentialLimits`).
     static func credentials(for config: OpenVPNConfig, given: TunnelCredentials?) throws -> TunnelCredentials {
-        if let given, !given.isTransmittable {
-            throw HelperError("Credentials cannot contain line breaks.")
-        }
         let credentials = merge(embedded: config.embeddedCredentials, given: given)
+        if let problem = credentials.problem { throw HelperError(problem) }
         let missing = config.credentialRequest.missing(given: credentials)
         guard missing.isEmpty else { throw CredentialsNeededError(missing) }
         return credentials
@@ -377,7 +387,7 @@ final class Engine {
 
         OpenVPN.removeFiles()
         // Numeric servers, so openvpn needs no DNS to reconnect (see OpenVPN.resolveHosts).
-        let resolved = OpenVPN.resolveHosts(config)
+        let resolved = OpenVPN.resolveHosts(config, deadline: OpenVPN.lookUpDeadline)
         for host in config.connectHosts where resolved[host] != [host] {
             if let addresses = resolved[host] { log("  \(host): " + addresses.joined(separator: ", ")) }
         }
@@ -420,9 +430,13 @@ final class Engine {
             OpenVPN.removeFiles()
             if let needed = error as? CredentialsNeededError {
                 log("\(name): \(needed.localizedDescription)")
+                throw Self.binding(needed, to: config)
             }
             throw error
         }
+        // Watched from here, before anything is set up for it: if openvpn dies meanwhile, the
+        // handler (waiting for the lock) finds the state saved below and cleans up.
+        watchForExit(pid: process.processIdentifier)
         lastStamp = phase("connect to \(connection.server ?? server) (\(connection.iface))", since: lastStamp)
 
         // openvpn has read the config (it only does again on SIGHUP, which nothing sends),
@@ -480,7 +494,6 @@ final class Engine {
         }
         save(state)
         child = process
-        watchForExit(pid: process.processIdentifier)
         keepManagement(management, pid: process.processIdentifier)
         NetworkMonitor.announceChange()
         _ = phase("total activation", since: overallStart)
@@ -757,7 +770,9 @@ final class Engine {
     }
 
     private func clearBypassRules(_ bypass: inout BypassState) {
-        if bypass.pfRules != nil {
+        // Also with only a token held: an adopted state forgets its rules (so the first
+        // reconcile reloads them), and a teardown before that must still empty the anchor.
+        if bypass.pfRules != nil || bypass.pfToken != nil {
             PacketFilter.clear()
         }
         if let token = bypass.pfToken {
@@ -782,7 +797,8 @@ final class Engine {
         lock.lock(); defer { lock.unlock() }
         // A tunnel we switched away from or took down ourselves no longer owns the state.
         guard let state = activeState, state.pid == pid else { return }
-        log("wireguard-go for \(state.name) exited unexpectedly; removing its routes, DNS and firewall rules")
+        let program = state.tunnelKind == .openvpn ? "openvpn" : "wireguard-go"
+        log("\(program) for \(state.name) exited unexpectedly; removing its routes, DNS and firewall rules")
         cleanup(state, killProcess: false)
         NetworkMonitor.announceChange()
     }

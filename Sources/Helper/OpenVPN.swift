@@ -197,7 +197,8 @@ enum OpenVPN {
         }
 
         var server: String?
-        let serverAddress = vars["trusted_ip"] ?? vars["trusted_ip6"]
+        // Validated like every other value from the hook: it ends up in the pf table text.
+        let serverAddress = [vars["trusted_ip"], vars["trusted_ip6"]].compactMap { $0 }.first(where: isIPAddress)
         if let ip = serverAddress {
             let host = ip.contains(":") ? "[\(ip)]" : ip
             server = host + (vars["trusted_port"].map { ":\($0)" } ?? "")
@@ -215,6 +216,15 @@ enum OpenVPN {
 
     // MARK: - Servers
 
+    /// How long looking up the servers may take in all. `up` runs under the engine lock in
+    /// the helper's single request loop, so a config full of names under an unanswering
+    /// domain must not stall it.
+    static let lookUpDeadline: TimeInterval = 4
+    /// Addresses kept per name, and for all servers together: every one is let through
+    /// "Block Traffic Outside the Tunnel", so a config must not exempt an arbitrary list.
+    static let maxAddressesPerHost = 4
+    static let maxAddresses = 48
+
     /// Looks up every host the config makes openvpn connect to (remotes, proxies), before
     /// the tunnel takes over the network's DNS, for `OpenVPNConfig.runtimeConfig(resolvedHosts:)`.
     ///
@@ -222,20 +232,56 @@ enum OpenVPN {
     /// with "Block Traffic Outside the Tunnel" lookups on the physical network are blocked,
     /// and during a reconnect the routes (persist-tun) and the DNS overlay still point into
     /// the tunnel that is down, so its own lookups of the server would fail either way. A
-    /// server whose address changes is picked up on the next connect. Hosts that do not
-    /// resolve now are left to openvpn.
-    static func resolveHosts(_ config: OpenVPNConfig) -> [String: [String]] {
-        var resolved: [String: [String]] = [:]
-        for host in config.connectHosts {
+    /// server whose address changes is picked up on the next connect.
+    ///
+    /// All names are looked up at once, and whatever has not answered by `deadline` (or
+    /// does not resolve, or falls outside the address budget) is left to openvpn as a name:
+    /// a slow resolver for one of several servers should not fail the connect, openvpn can
+    /// still use the name for its first connection (no rules are up yet), and the rules only
+    /// ever let through addresses openvpn was given or is connected to. Such a server cannot
+    /// be reconnected to while the rules block DNS, which is logged.
+    static func resolveHosts(_ config: OpenVPNConfig, deadline: TimeInterval,
+                             lookUp: @escaping (String) -> [String] = lookUp) -> [String: [String]] {
+        let hosts = config.connectHosts
+        let lock = NSLock()
+        var answers: [String: [String]] = [:]
+        let group = DispatchGroup()
+        for host in hosts where !isIPAddress(host) {
             // As openvpn would with remote-random-hostname: a random label in front, for
             // servers spread over a wildcard DNS name.
-            let name = config.randomizesHostnames && !isIPAddress(host) ? randomLabel() + "." + host : host
-            let addresses = lookUp(name)
-            if addresses.isEmpty {
-                log("Warning: could not look up \(host); OpenVPN will try itself")
-            } else {
-                resolved[host] = addresses
+            let name = config.randomizesHostnames ? randomLabel() + "." + host : host
+            group.enter()
+            DispatchQueue.global().async {
+                // getaddrinfo cannot be cancelled; a late answer is simply dropped.
+                let addresses = lookUp(name)
+                lock.lock()
+                answers[host] = addresses
+                lock.unlock()
+                group.leave()
             }
+        }
+        _ = group.wait(timeout: .now() + deadline)
+        lock.lock()
+        let answered = answers
+        lock.unlock()
+
+        // Numeric servers are let through as they are and count against the budget first.
+        var budget = maxAddresses - hosts.filter(isIPAddress).count
+        var resolved: [String: [String]] = [:]
+        for host in hosts where !isIPAddress(host) {
+            guard let addresses = answered[host] else {
+                log("Warning: \(host) did not resolve within \(Int(deadline)) s; OpenVPN will look it up itself, "
+                    + "and cannot reconnect to it while traffic outside the tunnel is blocked")
+                continue
+            }
+            let kept = Array(addresses.filter(isIPAddress).prefix(min(maxAddressesPerHost, max(budget, 0))))
+            if kept.isEmpty {
+                log(addresses.isEmpty ? "Warning: could not look up \(host); OpenVPN will try itself"
+                                      : "Warning: too many server addresses; \(host) is left to OpenVPN")
+                continue
+            }
+            budget -= kept.count
+            resolved[host] = kept
         }
         return resolved
     }
@@ -254,7 +300,7 @@ enum OpenVPN {
     }
 
     /// Numeric addresses for `name`, each once, of the families this Mac has addresses in
-    /// (AI_ADDRCONFIG), at most 8.
+    /// (AI_ADDRCONFIG), at most `maxAddressesPerHost`.
     static func lookUp(_ name: String) -> [String] {
         var hints = addrinfo()
         hints.ai_family = AF_UNSPEC
@@ -270,7 +316,7 @@ enum OpenVPN {
                               nil, 0, NI_NUMERICHOST) == 0 else { continue }
             let address = String(cString: host)
             if !addresses.contains(address) { addresses.append(address) }
-            if addresses.count == 8 { break }
+            if addresses.count == maxAddressesPerHost { break }
         }
         return addresses
     }
