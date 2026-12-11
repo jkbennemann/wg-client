@@ -263,8 +263,10 @@ name is the network's DHCP domain and the router's address, such as
   A pause made while the helper had never seen a network lasts until Resume.
 
 This is covered by unit tests of the decisions (every case above), of the network
-identification (sample `arp`/`ndp` output) and of the settings files; it has not yet been
-run through the installed helper on a real network change, wake or boot.
+identification (sample `arp`/`ndp` output) and of the settings files. Through an
+installed helper (macOS 27.2, one dual-stack home network) it has been tried for turning
+it on, trusting and untrusting the network, pausing by disconnecting, and Resume; a move
+between networks, a wake and a boot before login have not been tried.
 
 ## Stale connections
 
@@ -313,9 +315,15 @@ addresses on `lo0` and on utun interfaces the lab creates, not real tunnels): wi
 reset, idle and writing connections on a vanished address hang (IPv4 and IPv6); with it,
 idle, writing and still-connecting connections fail within a millisecond of the injected
 reset, for IPv4 and IPv6, once the address is gone; and for IPv4 also while the address
-sits on another utun. The IPv6 same-address case (the `lo0` copy next to the new
-tunnel's) and a run against real tunnels through the installed helper are not verified
-yet.
+sits on another utun; and for IPv6 in a same-address handover, with the `lo0` copy next
+to the new tunnel's, which stays undisturbed.
+
+Against real WireGuard tunnels through an installed helper
+(`scripts/dev/stale-connection-test.py`, IPv4; the tunnels had no IPv6 path): before, an
+idle connection was still open 15 s after a disconnect; with the reset, nine connections
+(HTTPS, SSH, SMTP, IMAPS, idle and writing) failed 120–300 ms after the request, on a
+disconnect, a switch to a tunnel with other addresses, and a switch to one with the same
+address. OpenVPN tunnels have not been measured this way.
 
 For development, `scripts/dev/stale-reset-lab.sh` (runs as root via sudo, touches only
 test addresses) checks each part of this on the local kernel, and
