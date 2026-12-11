@@ -19,5 +19,15 @@ let package = Package(
             dependencies: ["Shared"],
             path: "Sources/App"
         ),
+        .testTarget(
+            name: "SharedTests",
+            dependencies: ["Shared"],
+            path: "Tests/SharedTests"
+        ),
+        .testTarget(
+            name: "HelperTests",
+            dependencies: ["wireguard-client-helper"],
+            path: "Tests/HelperTests"
+        ),
     ]
 )
