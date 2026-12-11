@@ -312,6 +312,7 @@ final class OpenVPNManagement {
         private(set) var answered = 0
         private var rejectionsSinceConnected = 0
         private var dynamicAnswered = false
+        private var answeredPrivateKey = false
         /// The static challenge last asked, to ask it again with a rejected password.
         private var lastStaticChallenge: CredentialRequest.Challenge?
 
@@ -345,7 +346,16 @@ final class OpenVPNManagement {
                     return Outcome(problem: .unsupported("The password is longer than OpenVPN accepts (127 characters)."))
                 }
                 return Outcome(log: "OpenVPN management: \(text)")
-            case .fatal, .other:
+            case .fatal(let text):
+                // A wrong passphrase is reported as "Verification Failed" only when OpenSSL
+                // says "bad decrypt"; now and then a wrong key decrypts to garbage that
+                // fails later, and openvpn just gives up with this.
+                if answeredPrivateKey, text.contains("private key password verification failed") {
+                    return Outcome(problem: .rejected(CredentialRequest(privateKeyPassphrase: true,
+                                                                        rejected: .privateKeyPassphrase)))
+                }
+                return Outcome()
+            case .other:
                 return Outcome()
             }
         }
@@ -358,6 +368,7 @@ final class OpenVPNManagement {
                     return Outcome(problem: .needs(CredentialRequest(privateKeyPassphrase: true)),
                                    log: "OpenVPN asks for the private key's passphrase")
                 }
+                answeredPrivateKey = true
                 return Outcome(commands: Self.password(type: type, passphrase))
 
             case ("Auth", "username"):

@@ -90,6 +90,14 @@ final class OpenVPNManagementTests: XCTestCase {
                        .rejected(CredentialRequest(privateKeyPassphrase: true, rejected: .privateKeyPassphrase)))
         XCTAssertNil(connecting.respond(to: .verificationFailed(type: "Auth", reason: "TEMP try later")).problem)
 
+        // openvpn's fatal error for an undecodable key counts as a wrong passphrase once one was sent.
+        let fatal = Message.fatal("Error: private key password verification failed")
+        var noKey = Responder(credentials: TunnelCredentials(privateKeyPassphrase: "k"), usernameOnly: false, connected: false)
+        XCTAssertNil(noKey.respond(to: fatal).problem)
+        _ = noKey.respond(to: .need(type: "Private Key", what: "password", staticChallenge: nil))
+        XCTAssertEqual(noKey.respond(to: fatal).problem,
+                       .rejected(CredentialRequest(privateKeyPassphrase: true, rejected: .privateKeyPassphrase)))
+
         // Once connected, one rejection is an expired auth token; a second in a row is not.
         var connected = Responder(credentials: TunnelCredentials(username: "u", password: "p"),
                                   usernameOnly: false, connected: true)
