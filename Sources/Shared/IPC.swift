@@ -19,15 +19,18 @@ public struct IPCRequest: Codable {
     public var enabled: Bool?
     /// Protocol of the config sent with `import`; nil means the helper detects it.
     public var kind: TunnelKind?
+    /// Entered or saved credentials for an OpenVPN `up` (see `CredentialRequest`).
+    public var credentials: TunnelCredentials?
 
     public init(cmd: String, name: String? = nil, newName: String? = nil, config: String? = nil,
-                enabled: Bool? = nil, kind: TunnelKind? = nil) {
+                enabled: Bool? = nil, kind: TunnelKind? = nil, credentials: TunnelCredentials? = nil) {
         self.cmd = cmd
         self.name = name
         self.newName = newName
         self.config = config
         self.enabled = enabled
         self.kind = kind
+        self.credentials = credentials
     }
 }
 
@@ -109,6 +112,8 @@ public struct IPCResponse: Codable {
     public var log: String?
     /// Whether traffic that would bypass an active full tunnel is blocked (helper setting).
     public var blockOutsideTunnel: Bool?
+    /// With ok=false from `up`: what has to be entered before the tunnel can connect.
+    public var credentialsNeeded: CredentialRequest?
 
     public init(ok: Bool, error: String? = nil, version: Int? = nil, build: String? = nil,
                 activeTunnel: String? = nil, activeNetworks: [String]? = nil,

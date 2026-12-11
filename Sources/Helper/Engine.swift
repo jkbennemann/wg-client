@@ -53,6 +53,9 @@ final class Engine {
     private let lock = NSLock()
     private var child: Process?
     private var exitWatch: DispatchSourceProcess?
+    /// The active OpenVPN tunnel's management connection, which answers openvpn's questions
+    /// for credentials while it runs.
+    private var management: OpenVPNManagement?
     /// The network the last reconcile saw, so each change is logged once.
     private var lastNetwork: String?
 
@@ -94,6 +97,7 @@ final class Engine {
         } else {
             log("Adopted running tunnel \(state.name) on \(state.iface) (pid \(state.pid))")
             watchForExit(pid: state.pid)
+            if state.tunnelKind == .openvpn { attachManagement(state) }
             // Whatever replaced the helper may have flushed the pf anchor (the Homebrew cask's
             // uninstall does): have the first reconcile load the rules again.
             var adopted = state
@@ -105,9 +109,16 @@ final class Engine {
     }
 
     /// Brings up the stored tunnel `name`, switching away from the active one if any.
-    func activate(name: String) throws {
+    /// `credentials`: what the user entered for an OpenVPN tunnel that asks for them.
+    func activate(name: String, credentials: TunnelCredentials? = nil) throws {
         let (configText, kind) = try TunnelStore.read(name: name)
         lock.lock(); defer { lock.unlock() }
+
+        // Whatever still has to be entered is asked for before the active tunnel is touched.
+        var openvpn: (config: OpenVPNConfig, credentials: TunnelCredentials)?
+        if kind == .openvpn {
+            openvpn = try prepareOpenVPN(name: name, configText: configText, credentials: credentials)
+        }
 
         // The make-before-break handover needs two tunnels the helper fully controls side
         // by side; openvpn manages its own routes, so a switch involving OpenVPN stops the
@@ -118,7 +129,9 @@ final class Engine {
         }
         switch kind {
         case .wireguard: try upWireGuard(name: name, configText: configText)
-        case .openvpn: try upOpenVPN(name: name, configText: configText)
+        case .openvpn:
+            guard let openvpn else { return }
+            try upOpenVPN(name: name, config: openvpn.config, credentials: openvpn.credentials)
         }
     }
 
@@ -289,14 +302,52 @@ final class Engine {
 
     // MARK: - OpenVPN
 
-    /// Spawns openvpn on the vetted config and waits until its route-up hook reports the
-    /// tunnel carrying traffic, then applies the DNS it was given.
-    private func upOpenVPN(name: String, configText: String) throws {
-        let overallStart = DispatchTime.now()
+    /// Checks the config and that everything it asks for has been given: credentials
+    /// embedded in the config plus `given`. Throws `CredentialsNeededError` naming what is
+    /// missing, so the app can ask before anything is started or stopped.
+    private func prepareOpenVPN(name: String, configText: String,
+                                credentials given: TunnelCredentials?) throws -> (OpenVPNConfig, TunnelCredentials) {
         let config = try OpenVPNConfig.parse(configText)
         for warning in config.warnings {
             log("\(name): \(warning)")
         }
+        do {
+            return (config, try Self.credentials(for: config, given: given))
+        } catch let needed as CredentialsNeededError {
+            log("\(name) needs \(needed.request.summary) to connect; asking")
+            throw needed
+        }
+    }
+
+    /// The credentials openvpn will be answered with, or `CredentialsNeededError` for what
+    /// the config asks for and neither it nor `given` provides.
+    static func credentials(for config: OpenVPNConfig, given: TunnelCredentials?) throws -> TunnelCredentials {
+        if let given, !given.isTransmittable {
+            throw HelperError("Credentials cannot contain line breaks.")
+        }
+        let credentials = merge(embedded: config.embeddedCredentials, given: given)
+        let missing = config.credentialRequest.missing(given: credentials)
+        guard missing.isEmpty else { throw CredentialsNeededError(missing) }
+        return credentials
+    }
+
+    /// Entered values win over embedded ones (they are only asked for what the config lacks).
+    static func merge(embedded: TunnelCredentials?, given: TunnelCredentials?) -> TunnelCredentials {
+        var merged = embedded ?? TunnelCredentials()
+        guard let given else { return merged }
+        merged.username = given.username ?? merged.username
+        merged.password = given.password ?? merged.password
+        merged.privateKeyPassphrase = given.privateKeyPassphrase
+        merged.challengeResponse = given.challengeResponse
+        merged.challengeState = given.challengeState
+        return merged
+    }
+
+    /// Spawns openvpn on the vetted config, answers its questions for credentials, and waits
+    /// until its route-up hook reports the tunnel carrying traffic, then applies the DNS it
+    /// was given.
+    private func upOpenVPN(name: String, config: OpenVPNConfig, credentials: TunnelCredentials) throws {
+        let overallStart = DispatchTime.now()
         let binary = helperDir + "/openvpn"
         guard FileManager.default.isExecutableFile(atPath: binary) else {
             throw HelperError("openvpn not found at \(binary) — reinstall the helper")
@@ -321,15 +372,9 @@ final class Engine {
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: binary)
-        // Options given after --config win over the config's own; none of these can appear
-        // in it anyway (OpenVPNConfig drops them).
-        process.arguments = [
-            "--config", OpenVPN.configPath,
-            "--script-security", "2",
-            "--route-up", hook,
-            "--dns-updown", hook,
-            "--status", OpenVPN.statusPath, "2",
-        ]
+        process.arguments = OpenVPN.arguments(configPath: OpenVPN.configPath, hook: hook,
+                                              statusPath: OpenVPN.statusPath,
+                                              managementPath: OpenVPN.managementPath)
         process.environment = ["PATH": "/usr/sbin:/sbin:/usr/bin:/bin"]
         process.standardInput = FileHandle.nullDevice
         do {
@@ -341,25 +386,24 @@ final class Engine {
         var lastStamp = phase("spawn openvpn", since: overallStart)
 
         let server = config.remotes.first?.host ?? "the server"
-        let deadline = Date().addingTimeInterval(OpenVPN.connectTimeout)
-        var connection: OpenVPN.Connection?
-        while connection == nil {
-            connection = OpenVPN.readConnection()
-            if connection != nil { break }
-            if !process.isRunning {
-                OpenVPN.removeFiles()
-                throw HelperError("OpenVPN stopped before it connected to \(server). "
-                    + "The log (View Log) shows why, e.g. a rejected certificate.")
+        let management = OpenVPNManagement(socketPath: OpenVPN.managementPath, credentials: credentials,
+                                           usernameOnly: config.asksUsernameOnly)
+        let connection: OpenVPN.Connection
+        do {
+            try management.connect(deadline: Date().addingTimeInterval(5), isAlive: { process.isRunning })
+            management.start()
+            connection = try OpenVPN.awaitConnection(
+                process: process, management: management, timeout: OpenVPN.connectTimeout, server: server,
+                stop: { terminateProcess(pid: $0, grace: 6) }, connected: { OpenVPN.readConnection() })
+        } catch {
+            management.close()
+            if process.isRunning { terminateProcess(pid: process.processIdentifier, grace: 6) }
+            OpenVPN.removeFiles()
+            if let needed = error as? CredentialsNeededError {
+                log("\(name): \(needed.localizedDescription)")
             }
-            if Date() > deadline {
-                terminateProcess(pid: process.processIdentifier, grace: 6)
-                OpenVPN.removeFiles()
-                throw HelperError("OpenVPN could not connect to \(server) within "
-                    + "\(Int(OpenVPN.connectTimeout)) seconds. The log (View Log) shows how far it got.")
-            }
-            usleep(20_000)
+            throw error
         }
-        guard let connection else { return }
         lastStamp = phase("connect to \(connection.server ?? server) (\(connection.iface))", since: lastStamp)
 
         // openvpn has read the config (it only does again on SIGHUP, which nothing sends),
@@ -394,10 +438,61 @@ final class Engine {
         save(state)
         child = process
         watchForExit(pid: process.processIdentifier)
+        keepManagement(management, pid: process.processIdentifier)
         NetworkMonitor.announceChange()
         _ = phase("total activation", since: overallStart)
         log("Tunnel \(name) is up on \(connection.iface)"
             + (connection.addresses.isEmpty ? "" : " with \(connection.addresses.joined(separator: ", "))"))
+    }
+
+    /// Keeps `management` answering openvpn for the tunnel run by `pid`. Something it cannot
+    /// answer later (asked again after a restart of the helper, which keeps entered
+    /// credentials only in memory) or a repeated rejection ends the tunnel: openvpn would
+    /// otherwise wait for an answer forever with the Mac's traffic routed into it.
+    private func keepManagement(_ management: OpenVPNManagement, pid: Int32) {
+        self.management?.close()
+        self.management = management
+        management.onProblem { [weak self] problem in
+            DispatchQueue.global().async { self?.managementProblem(problem, pid: pid) }
+        }
+    }
+
+    private func managementProblem(_ problem: OpenVPNManagement.Problem, pid: Int32) {
+        lock.lock(); defer { lock.unlock() }
+        guard let state = activeState, state.pid == pid else { return }
+        switch problem {
+        case .needs(let request):
+            log("OpenVPN for \(state.name) asks again for \(request.summary), which the helper no longer has "
+                + "(entered credentials are kept in memory only, and the helper was restarted since connecting). "
+                + "Disconnecting; connect again to enter them.")
+        case .rejected, .challenge:
+            log("\(state.name): \(problem.error.localizedDescription) Disconnecting; connect again to enter new credentials.")
+        case .unsupported(let message):
+            log("\(state.name): \(message) Disconnecting.")
+        }
+        cleanup(state, killProcess: true)
+        NetworkMonitor.announceChange()
+        log("Tunnel \(state.name) is down")
+    }
+
+    /// After a restart of the helper: takes over answering a running openvpn, with the
+    /// credentials embedded in its config (what the user entered is gone with the old helper).
+    private func attachManagement(_ state: ActiveState) {
+        guard FileManager.default.fileExists(atPath: OpenVPN.managementPath) else { return }
+        let embedded = (try? TunnelStore.read(name: state.name))
+            .flatMap { try? OpenVPNConfig.parse($0.config) }
+        let management = OpenVPNManagement(socketPath: OpenVPN.managementPath,
+                                           credentials: embedded?.embeddedCredentials ?? TunnelCredentials(),
+                                           usernameOnly: embedded?.asksUsernameOnly ?? false,
+                                           alreadyConnected: true)
+        do {
+            try management.connect(deadline: Date().addingTimeInterval(2), isAlive: { kill(state.pid, 0) == 0 })
+        } catch {
+            log("Warning: could not reach OpenVPN's management interface: \(error.localizedDescription)")
+            return
+        }
+        management.start()
+        keepManagement(management, pid: state.pid)
     }
 
     /// openvpn reconnects on its own (ping-restart, a new network) and may come back on
@@ -613,6 +708,11 @@ final class Engine {
         return now
     }
 
+    private func closeManagement() {
+        management?.close()
+        management = nil
+    }
+
     func down() throws {
         lock.lock(); defer { lock.unlock() }
         guard let state = activeState else {
@@ -643,6 +743,8 @@ final class Engine {
     }
 
     private func cleanup(_ state: ActiveState, killProcess: Bool) {
+        // Hung up first, so openvpn going away is not taken for a problem to act on.
+        closeManagement()
         // Restore DNS first (instant, in-process) so name resolution is never left
         // pointing at the now-gone tunnel, even briefly.
         if let dnsBackup = state.dnsBackup {

@@ -28,6 +28,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         controller.onError = { [weak self] message in
             self?.showError(message)
         }
+        controller.onCredentialsNeeded = { name, fields, prefill, note, rememberDefault in
+            CredentialPrompt.run(tunnel: name, fields: fields, prefill: prefill, note: note,
+                                 rememberDefault: rememberDefault)
+        }
 
         state.objectWillChange
             .receive(on: DispatchQueue.main)

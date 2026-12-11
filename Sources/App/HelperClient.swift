@@ -33,6 +33,9 @@ enum HelperClient {
         let data = try UnixSocket.recvUntil(fd, terminator: Data([0x0A]))
         let response = try JSONDecoder().decode(IPCResponse.self, from: data)
         guard response.ok else {
+            if let needed = response.credentialsNeeded {
+                throw CredentialsNeededError(needed, message: response.error)
+            }
             throw HelperClientError.failure(response.error ?? "Unknown helper error")
         }
         return response
@@ -47,8 +50,9 @@ enum HelperClient {
     }
 
     /// OpenVPN can take up to its connect timeout (20 s), plus stopping a previous tunnel.
-    static func up(_ name: String) throws {
-        try request(IPCRequest(cmd: "up", name: name), timeout: 60)
+    /// Throws `CredentialsNeededError` when an OpenVPN tunnel needs something entered.
+    static func up(_ name: String, credentials: TunnelCredentials? = nil) throws {
+        try request(IPCRequest(cmd: "up", name: name, credentials: credentials), timeout: 60)
     }
 
     static func down() throws {

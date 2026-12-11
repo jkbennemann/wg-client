@@ -32,6 +32,9 @@ final class TunnelController {
     let state: AppState
     private let queue = DispatchQueue(label: "tunnel-controller")
     var onError: ((String) -> Void)?
+    /// Asks the user for OpenVPN credentials (on the main thread); nil when cancelled.
+    var onCredentialsNeeded: ((_ tunnel: String, _ fields: CredentialRequest, _ prefill: TunnelCredentials,
+                               _ note: String?, _ rememberDefault: Bool) -> CredentialAnswer?)?
 
     init(state: AppState) {
         self.state = state
@@ -78,7 +81,66 @@ final class TunnelController {
     func activate(_ name: String) {
         guard !state.busy else { return }
         markBusy("Activating \(name)…")
-        performInBackground { try HelperClient.up(name) }
+        performInBackground { try self.connect(name) }
+    }
+
+    private struct Cancelled: Error {}
+
+    /// `up`, asking for whatever an OpenVPN tunnel needs entered until it connects or the
+    /// user cancels. Saved credentials are tried first and silently; ones the server or key
+    /// rejects are dropped from the keychain and asked for again. Runs on `queue`.
+    private func connect(_ name: String) throws {
+        var credentials: TunnelCredentials?
+        var triedSaved = false
+        var remember = false
+        while true {
+            do {
+                try HelperClient.up(name, credentials: credentials)
+                if remember, let credentials { CredentialStore.save(credentials, for: name) }
+                return
+            } catch let needed as CredentialsNeededError {
+                let request = needed.request
+                var current = credentials ?? TunnelCredentials()
+                var note: String?
+                if let rejected = request.rejected {
+                    CredentialStore.delete(name)
+                    switch rejected {
+                    case .credentials: current.password = nil
+                    case .privateKeyPassphrase: current.privateKeyPassphrase = nil
+                    }
+                    current.challengeResponse = nil
+                    current.challengeState = nil
+                    note = needed.message
+                } else if request.challenge?.isDynamic == true {
+                    note = "The server accepted the password and asks one more question to complete the login."
+                }
+                if !triedSaved, request.rejected == nil, let saved = CredentialStore.load(name) {
+                    triedSaved = true
+                    current.username = current.username ?? saved.username
+                    current.password = current.password ?? saved.password
+                    current.privateKeyPassphrase = current.privateKeyPassphrase ?? saved.privateKeyPassphrase
+                    if request.missing(given: current).isEmpty {
+                        credentials = current
+                        continue
+                    }
+                }
+                // After a rejection everything asked for is shown again (the username filled
+                // in); otherwise only what is still missing.
+                var fields = request.rejected != nil ? request : request.missing(given: current)
+                if fields.isEmpty { fields = request }
+                let prefill = current
+                let rememberDefault = triedSaved || remember
+                var answer: CredentialAnswer?
+                DispatchQueue.main.sync {
+                    state.busyLabel = "Waiting for sign-in…"
+                    answer = onCredentialsNeeded?(name, fields, prefill, note, rememberDefault)
+                    state.busyLabel = "Activating \(name)…"
+                }
+                guard let answer else { throw Cancelled() }
+                credentials = answer.credentials
+                remember = answer.remember
+            }
+        }
     }
 
     func deactivate() {
@@ -112,7 +174,10 @@ final class TunnelController {
         // Optimistic: drop the row immediately so the button feels instant; the
         // subsequent refresh reconciles (re-adds it if the helper call actually failed).
         state.tunnels.removeAll { $0.name == name }
-        performInBackground { try HelperClient.delete(name) }
+        performInBackground {
+            try HelperClient.delete(name)
+            CredentialStore.delete(name)
+        }
     }
 
     /// Renames a tunnel. `completion` receives the new name on success (so the UI can
@@ -131,6 +196,7 @@ final class TunnelController {
                     throw ConfigError("“\(trimmed)” is not a valid tunnel name.")
                 }
                 try HelperClient.rename(name, to: trimmed)
+                CredentialStore.rename(from: name, to: trimmed)
             } catch {
                 errorMessage = error.localizedDescription
             }
@@ -200,6 +266,8 @@ final class TunnelController {
             var errorMessage: String?
             do {
                 try work()
+            } catch is Cancelled {
+                // The user closed the sign-in prompt: nothing to report.
             } catch {
                 errorMessage = error.localizedDescription
             }

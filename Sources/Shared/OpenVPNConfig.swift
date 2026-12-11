@@ -50,6 +50,19 @@ public struct OpenVPNConfig {
     public private(set) var dns: [String] = []
     public private(set) var warnings: [String] = []
 
+    /// How `auth-user-pass` gets its credentials; the last of the option or block wins, as in openvpn.
+    enum Auth {
+        case prompt
+        case usernameOnly
+        case embedded(username: String, password: String?)
+    }
+    private(set) var auth: Auth?
+    /// `askpass` without a file: the private key's passphrase is asked for at startup.
+    private(set) var asksKeyPassphrase = false
+    /// The embedded `<key>` is encrypted, so openvpn asks for its passphrase when loading it.
+    private(set) var hasEncryptedKey = false
+    private(set) var staticChallenge: CredentialRequest.Challenge?
+
     /// Longest line openvpn reads in one piece (OPTION_LINE_SIZE is 256 including the
     /// newline); longer lines are split, and the rest is parsed as a line of its own.
     static let maxLineLength = 250
@@ -148,6 +161,9 @@ public struct OpenVPNConfig {
         guard !config.remotes.isEmpty else {
             throw ConfigError("The config names no server (no “remote” line)")
         }
+        if config.staticChallenge != nil, case .usernameOnly? = config.auth {
+            throw ConfigError("“static-challenge” cannot be combined with “auth-user-pass username-only”")
+        }
         // Whatever openvpn could not read back as written (overlong lines) fails at import.
         _ = try config.runtimeConfig()
         return config
@@ -199,6 +215,7 @@ public struct OpenVPNConfig {
                         throw ConfigError("<\(tag)> is empty (line \(lineNumber))")
                     }
                     if !embedded.contains(tag) { embedded.append(tag) }
+                    noteCredentials(inBlock: tag, lines: content)
                     items.append(.block(name: tag, lines: content))
                 }
                 continue
@@ -249,14 +266,31 @@ public struct OpenVPNConfig {
         case "tls-verify", "auth-user-pass-verify", "client-connect", "client-disconnect", "learn-address":
             throw ConfigError("“\(name)” runs a command (\(line)), which is not supported")
         case "auth-user-pass":
-            if args.isEmpty || args.first == "username-only" {
-                throw ConfigError("This config asks for a username and password (auth-user-pass, \(line)). "
-                    + "Entering credentials is not supported yet; embed them in an <auth-user-pass> block "
-                    + "(username on the first line, password on the second) to use it")
+            // Asked for when connecting; the helper answers openvpn from what was entered.
+            switch args.first {
+            case nil:
+                auth = .prompt
+            case "username-only"?:
+                auth = .usernameOnly
+            default:
+                throw ConfigError("“auth-user-pass” points to a file (\(line)). Remove the file name to be asked "
+                    + "when connecting, or embed the file as an <auth-user-pass> block")
             }
-            throw ConfigError("“auth-user-pass” points to a file (\(line)); embed it as an <auth-user-pass> block instead")
-        case "askpass", "static-challenge":
-            throw ConfigError("“\(name)” needs interactive input (\(line)), which is not supported yet")
+            return .option(name: name, args: args)
+        case "askpass":
+            guard args.isEmpty else {
+                throw ConfigError("“askpass” points to a file (\(line)). Remove the file name to be asked "
+                    + "for the passphrase when connecting")
+            }
+            asksKeyPassphrase = true
+            return .option(name: name, args: args)
+        case "static-challenge":
+            guard args.count >= 2, args.count <= 3, let echo = Int(args[1]), echo == 0 || echo == 1,
+                  args.count == 2 || ["scrv1", "concat"].contains(args[2]) else {
+                throw ConfigError("“static-challenge” needs a question, 0 or 1, and optionally scrv1 or concat (\(line))")
+            }
+            staticChallenge = CredentialRequest.Challenge(text: args[0], echo: echo == 1)
+            return .option(name: name, args: args)
         case _ where Self.fileOptions.contains(name):
             throw ConfigError("“\(name)” points to a file (\(line)). Embed its contents in the config "
                 + "instead: <\(name)> … </\(name)>")
@@ -287,8 +321,11 @@ public struct OpenVPNConfig {
             // Above 4 openvpn logs packet and key details, and the log is readable by all.
             if let level = Int(args.first ?? ""), level > 4 { args = ["4"] }
         case "auth-retry":
+            // With "interact" openvpn asks again after a rejection, and the helper would only
+            // repeat what was rejected; the app asks on the next connect instead.
             if args.first == "interact" {
-                warnings.append("“auth-retry interact” changed to “nointeract” (\(line)): there is no prompt")
+                warnings.append("“auth-retry interact” changed to “nointeract” (\(line)): "
+                    + "after a rejected password, WG Client asks again when connecting")
                 args = ["nointeract"]
             }
         case "http-proxy", "socks-proxy":
@@ -331,6 +368,58 @@ public struct OpenVPNConfig {
             break
         }
         return .option(name: name, args: args)
+    }
+
+    private mutating func noteCredentials(inBlock tag: String, lines: [String]) {
+        switch tag {
+        case "auth-user-pass":
+            // As openvpn reads it: the username is the first line, the password the second;
+            // without a password openvpn asks for one.
+            let password = lines.count > 1 && !lines[1].isEmpty ? lines[1] : nil
+            auth = .embedded(username: lines[0], password: password)
+        case "key":
+            // PKCS#8 ("BEGIN ENCRYPTED PRIVATE KEY") and the traditional PEM header
+            // ("Proc-Type: 4,ENCRYPTED") both say so in the clear.
+            if lines.contains(where: { $0.contains("ENCRYPTED") }) { hasEncryptedKey = true }
+        default:
+            break
+        }
+    }
+
+    // MARK: - Credentials
+
+    /// What has to be entered to connect with this config, as far as the config tells. An
+    /// encrypted `<pkcs12>` only shows when openvpn opens it; the helper asks then.
+    public var credentialRequest: CredentialRequest {
+        var request = CredentialRequest()
+        switch auth {
+        case .prompt?:
+            request.username = true
+            request.password = true
+        case .usernameOnly?:
+            request.username = true
+        case .embedded(_, let password)?:
+            request.password = password == nil
+        case nil:
+            break
+        }
+        request.privateKeyPassphrase = asksKeyPassphrase || hasEncryptedKey
+        // openvpn only uses the challenge when it asks for the username and password.
+        if auth != nil { request.challenge = staticChallenge }
+        return request
+    }
+
+    /// `auth-user-pass username-only`: openvpn sends a username and no password.
+    public var asksUsernameOnly: Bool {
+        if case .usernameOnly? = auth { return true }
+        return false
+    }
+
+    /// Username and password from an `<auth-user-pass>` block. openvpn never sees the block
+    /// (see `runtimeConfig()`); the helper answers its question with these instead.
+    public var embeddedCredentials: TunnelCredentials? {
+        guard case .embedded(let username, let password)? = auth else { return nil }
+        return TunnelCredentials(username: username, password: password)
     }
 
     /// Splits one line the way openvpn's `parse_line` does.
@@ -398,15 +487,34 @@ public struct OpenVPNConfig {
 
     /// The config openvpn actually reads: the kept options and blocks, one token form
     /// openvpn parses back to exactly the tokens checked here.
+    ///
+    /// `auth-user-pass` always comes out without credentials, so openvpn asks the helper
+    /// over its management interface: credentials embedded in an `<auth-user-pass>` block
+    /// are answered from the stored config. That way the copy openvpn reads holds no
+    /// password, and a `static-challenge` works with embedded credentials too (openvpn
+    /// itself would ask for the response on the console then).
     public func runtimeConfig() throws -> String {
         var lines = ["# Written by WG Client from a validated .ovpn; do not edit."]
-        try Self.serialize(items, into: &lines)
+        var authLine: [String]?
+        switch auth {
+        case .usernameOnly?: authLine = ["auth-user-pass", "username-only"]
+        case .some: authLine = ["auth-user-pass"]
+        case nil: break
+        }
+        try Self.serialize(items, into: &lines, authLine: &authLine)
         return lines.joined(separator: "\n") + "\n"
     }
 
-    private static func serialize(_ items: [Item], into lines: inout [String]) throws {
+    /// `authLine` is written in place of the first `auth-user-pass` option or block and
+    /// set to nil; later ones are left out.
+    private static func serialize(_ items: [Item], into lines: inout [String], authLine: inout [String]?) throws {
         for item in items {
             switch item {
+            case .option("auth-user-pass", _), .block("auth-user-pass", _):
+                if let line = authLine {
+                    lines.append(line.joined(separator: " "))
+                    authLine = nil
+                }
             case let .option(name, args):
                 let line = ([name] + args).map(quote).joined(separator: " ")
                 guard line.utf8.count <= maxLineLength else {
@@ -419,7 +527,7 @@ public struct OpenVPNConfig {
                 lines.append("</\(name)>")
             case let .connection(inner):
                 lines.append("<connection>")
-                try serialize(inner, into: &lines)
+                try serialize(inner, into: &lines, authLine: &authLine)
                 lines.append("</connection>")
             }
         }

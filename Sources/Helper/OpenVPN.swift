@@ -38,13 +38,62 @@ enum OpenVPN {
     static let statusPath = Engine.stateDir + "/openvpn.status"
     static let routeUpPath = Engine.stateDir + "/openvpn-route-up.json"
     static let dnsPath = Engine.stateDir + "/openvpn-dns.json"
+    /// openvpn's management socket (see `OpenVPNManagement`); root-only like the directory.
+    static let managementPath = Engine.stateDir + "/openvpn.mgmt"
 
     /// How long `up` waits for the first route-up before giving up on the server.
     static let connectTimeout: TimeInterval = 20
 
     static func removeFiles() {
-        for path in [configPath, statusPath, routeUpPath, dnsPath] {
+        for path in [configPath, statusPath, routeUpPath, dnsPath, managementPath] {
             try? FileManager.default.removeItem(atPath: path)
+        }
+    }
+
+    // MARK: - Running openvpn
+
+    /// The command line the helper runs openvpn with. Options given after `--config` win over
+    /// the config's own; none of these can appear in it anyway (OpenVPNConfig drops them).
+    static func arguments(configPath: String, hook: String, statusPath: String,
+                          managementPath: String) -> [String] {
+        [
+            "--config", configPath,
+            "--script-security", "2",
+            "--route-up", hook,
+            "--dns-updown", hook,
+            "--status", statusPath, "2",
+            // Questions for credentials come to the helper; a unix socket in a root-only
+            // directory, never a TCP port, which any local user could connect to.
+            "--management", managementPath, "unix",
+            "--management-query-passwords",
+        ]
+    }
+
+    /// Waits until `connected` reports the tunnel up. Fails, after stopping openvpn with
+    /// `stop`, when openvpn asks for credentials it was not given or reports them rejected
+    /// (a `CredentialsNeededError`), exits, or takes longer than `timeout`.
+    static func awaitConnection<T>(process: Process, management: OpenVPNManagement, timeout: TimeInterval,
+                                   server: String, stop: (Int32) -> Void, connected: () -> T?) throws -> T {
+        let deadline = Date().addingTimeInterval(timeout)
+        while true {
+            if let result = connected() { return result }
+            if let problem = management.problem {
+                stop(process.processIdentifier)
+                throw problem.error
+            }
+            if !process.isRunning {
+                // Its last words (a rejected passphrase, a fatal error) may still be in flight.
+                management.drain(timeout: 0.5)
+                if let problem = management.problem { throw problem.error }
+                let reason = management.fatalMessage.map { ": \($0)" } ?? ". The log (View Log) shows why, e.g. a rejected certificate."
+                throw HelperError("OpenVPN stopped before it connected to \(server)\(reason)")
+            }
+            if Date() > deadline {
+                stop(process.processIdentifier)
+                throw HelperError("OpenVPN could not connect to \(server) within \(Int(timeout)) seconds. "
+                    + "The log (View Log) shows how far it got.")
+            }
+            usleep(20_000)
         }
     }
 

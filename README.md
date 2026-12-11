@@ -256,8 +256,28 @@ connect, and `openvpn` only ever reads a copy rewritten from the vetted options:
   OpenVPN.
 - Only routed tunnels (`dev tun`) work; macOS has no TAP devices.
 - `verb` is capped at 4: higher levels log key material, and the log is readable.
-- Username/password login needs the credentials embedded as an `<auth-user-pass>`
-  block (username, then password, one per line); there is no prompt yet.
+- `auth-user-pass` and `askpass` work without a file name (WG Client asks, see below)
+  or embedded (`<auth-user-pass>`: username, then password, one per line); pointing them
+  at a file is refused.
+
+**Usernames, passwords, passphrases and challenges.** When a config needs something
+entered (`auth-user-pass` without credentials, an `<auth-user-pass>` block with only a
+username, an encrypted private key or bare `askpass`, a `static-challenge`), connecting
+shows a sign-in prompt with a field for each. **Remember in Keychain** stores username,
+password and passphrase in your login keychain (one item per tunnel, kept in step when
+the tunnel is renamed or deleted), and later connects use them without asking; if the
+server or the key rejects them, the item is deleted and the prompt comes back. Challenge
+responses (one-time codes) are never stored. A further question the server asks after
+the password (OpenVPN's dynamic challenge, `CRV1`) is shown as a second prompt.
+
+The helper runs openvpn with its management interface on a unix socket in its
+root-only state directory (`--management-query-passwords`) and answers openvpn's
+questions from what was entered, held in memory only: never written to disk or logged.
+Credentials embedded in the config are answered the same way, so the copy of the config
+openvpn reads holds no password. openvpn asks again on reconnects (`auth-nocache`, an
+expired auth token, a restart) and gets the same answers. After an update or restart
+of the helper while connected, those answers are gone: if openvpn asks again then, the
+tunnel is disconnected (with a line in the log) instead of waiting.
 
 DNS servers and search domains the server pushes (`dhcp-option DNS`/`DOMAIN` or
 `dns`) are applied like a WireGuard `DNS =` line and kept across network changes.
@@ -401,5 +421,6 @@ list optimistically before the helper round-trip completes.
 - No on-demand activation.
 - OpenVPN: **Block Traffic Outside the Tunnel** only applies to WireGuard tunnels.
   Split DNS (`dns server … resolve-domains`) is applied as ordinary DNS: the
-  server's resolver answers all lookups, not just those domains. No prompts for
-  passwords, challenge/response or private-key passphrases.
+  server's resolver answers all lookups, not just those domains. Smart cards and
+  hardware tokens (PKCS#11), `management-external-key` and proxy credentials are not
+  supported, and passwords are limited to 127 characters (OpenVPN's own limit).

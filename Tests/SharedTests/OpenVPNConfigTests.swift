@@ -77,8 +77,10 @@ final class OpenVPNConfigTests: XCTestCase {
         rejects(base + "\ntls-auth ta.key 1\n", "file tls-auth")
         rejects(base + "\nconfig /tmp/other.ovpn\n", "include")
         rejects(base + "\ntls-verify /tmp/v.sh\n", "tls-verify")
-        rejects(base + "\nauth-user-pass\n", "interactive auth", contains: "username and password")
-        rejects(base + "\nauth-user-pass /tmp/creds\n", "auth file")
+        // Credentials entered when connecting are fine (CredentialPolicyTests); files are not.
+        check((try? OpenVPNConfig.parse(base + "\nauth-user-pass\n")) != nil, "interactive auth accepted")
+        rejects(base + "\nauth-user-pass /tmp/creds\n", "auth file", contains: "points to a file")
+        rejects(base + "\naskpass /tmp/pass\n", "askpass file", contains: "points to a file")
         rejects(base + "\nfrobnicate 1\n", "unknown option", contains: "Unsupported")
         rejects(base.replacingOccurrences(of: "dev tun", with: "dev tap"), "tap", contains: "routed")
         rejects(base + "\n<up>\n/tmp/x\n</up>\n", "inline up block")

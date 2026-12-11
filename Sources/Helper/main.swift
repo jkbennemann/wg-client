@@ -155,7 +155,7 @@ func dispatch(_ request: IPCRequest) -> IPCResponse {
 
         case "up":
             guard let name = request.name else { throw HelperError("up requires name") }
-            try engine.activate(name: name)
+            try engine.activate(name: name, credentials: request.credentials)
             return IPCResponse(ok: true, activeTunnel: engine.activeName,
                                activeNetworks: engine.activeNetworks)
 
@@ -180,6 +180,10 @@ func dispatch(_ request: IPCRequest) -> IPCResponse {
         default:
             throw HelperError("Unknown command: \(request.cmd)")
         }
+    } catch let needed as CredentialsNeededError {
+        var response = IPCResponse(ok: false, error: needed.localizedDescription)
+        response.credentialsNeeded = needed.request
+        return response
     } catch {
         return IPCResponse(ok: false, error: error.localizedDescription)
     }
