@@ -18,7 +18,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.setActivationPolicy(.accessory)
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        statusItem.button?.image = NSImage(systemSymbolName: "network", accessibilityDescription: "WireGuard")
+        statusItem.button?.image = NSImage(systemSymbolName: "network", accessibilityDescription: "WG Client")
         statusItem.button?.image?.isTemplate = true
 
         let menu = NSMenu()
@@ -152,7 +152,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func updateIcon() {
         guard let button = statusItem?.button else { return }
         let symbol = state.busy ? "arrow.triangle.2.circlepath" : "network"
-        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "WireGuard")
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "WG Client")
         button.image?.isTemplate = true
         button.alphaValue = (state.isActive || state.busy) ? 1.0 : 0.45
     }
@@ -220,9 +220,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panel.title = "Import Tunnel(s)"
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
-        if let confType = UTType(filenameExtension: "conf") {
-            panel.allowedContentTypes = [confType]
-        }
+        panel.message = "WireGuard (.conf) and OpenVPN (.ovpn) configurations"
+        panel.allowedContentTypes = ["conf", "ovpn"].compactMap { UTType(filenameExtension: $0) }
         guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
         controller.importFiles(panel.urls)
     }
@@ -235,7 +234,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.activate(ignoringOtherApps: true)
         NSApp.orderFrontStandardAboutPanel(options: [
             .credits: NSAttributedString(
-                string: "An open-source client for WireGuard® on macOS. Tunnels are powered by wireguard-go via a privileged helper daemon. Not affiliated with WireGuard LLC.",
+                string: "An open-source client for WireGuard® and OpenVPN® on macOS. Tunnels are powered by wireguard-go and OpenVPN via a privileged helper daemon. Not affiliated with WireGuard LLC or OpenVPN Inc. OpenVPN is GPL-2.0 licensed; its license and source are listed in the app's Resources/licenses folder.",
                 attributes: [.font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)]
             )
         ])
@@ -250,7 +249,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func promptHelperInstall(firstRun: Bool) {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
-        alert.messageText = firstRun ? "Install WireGuard Helper" : "WireGuard Helper Required"
+        alert.messageText = firstRun ? "Install VPN Helper" : "VPN Helper Required"
         alert.informativeText = "Creating VPN tunnels requires a privileged helper daemon. "
             + "It is installed once with an administrator prompt and then starts automatically."
         alert.addButton(withTitle: "Install…")

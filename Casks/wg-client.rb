@@ -4,7 +4,7 @@ cask "wg-client" do
 
   url "https://github.com/jkbennemann/wg-client/releases/download/v#{version}/WG-Client-#{version}.zip"
   name "WG Client"
-  desc "Menu-bar WireGuard client with multi-tunnel support"
+  desc "Menu-bar WireGuard and OpenVPN client with multi-tunnel support"
   homepage "https://github.com/jkbennemann/wg-client"
 
   # 0.0.x is a pre-1.0 line; allow Homebrew to see any newer tag as an upgrade.

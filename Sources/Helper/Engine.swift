@@ -1,8 +1,10 @@
 import Foundation
 import Shared
 
-/// Owns the lifecycle of the active tunnel: spawns wireguard-go, pushes the config over
-/// UAPI, sets up addresses/routes/DNS, and tears everything down again.
+/// Owns the lifecycle of the active tunnel. WireGuard: spawns wireguard-go, pushes the
+/// config over UAPI, sets up addresses/routes/DNS. OpenVPN: spawns openvpn, which does its
+/// own addresses and routes, and applies the DNS it reports (see `OpenVPN`). Either way it
+/// tears everything down again.
 /// Exactly one tunnel is active at a time — activating a tunnel switches away from the
 /// previous one.
 final class Engine {
@@ -18,6 +20,19 @@ final class Engine {
         var dns: [String]?
         /// What keeps traffic from bypassing the tunnel; nil in state from older helpers.
         var bypass: BypassState?
+        /// nil in state written by helpers before OpenVPN support: WireGuard.
+        var kind: TunnelKind?
+        var openvpn: OpenVPNSession?
+
+        var tunnelKind: TunnelKind { kind ?? .wireguard }
+    }
+
+    /// What openvpn reported when it connected, for the status view.
+    struct OpenVPNSession: Codable {
+        var addresses: [String]
+        var server: String?
+        var redirectGateway: Bool
+        var connectedSince: Double
     }
 
     /// The scoped default routes and pf rules managed by `enforceBypassPolicy`.
@@ -37,10 +52,14 @@ final class Engine {
     /// The network the last reconcile saw, so each change is logged once.
     private var lastNetwork: String?
 
-    /// Directory the helper binary lives in; wireguard-go is installed next to it.
+    /// The helper binary itself; openvpn runs it as its hook.
+    private lazy var helperPath: String = {
+        URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath().path
+    }()
+
+    /// Directory the helper binary lives in; wireguard-go and openvpn are installed next to it.
     private lazy var helperDir: String = {
-        URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
-            .deletingLastPathComponent().path
+        URL(fileURLWithPath: helperPath).deletingLastPathComponent().path
     }()
 
     func ensureDirectories() throws {
@@ -80,9 +99,25 @@ final class Engine {
         }
     }
 
-    func up(name: String, configText: String) throws {
+    /// Brings up the stored tunnel `name`, switching away from the active one if any.
+    func activate(name: String) throws {
+        let (configText, kind) = try TunnelStore.read(name: name)
         lock.lock(); defer { lock.unlock() }
 
+        // The make-before-break handover needs two tunnels the helper fully controls side
+        // by side; openvpn manages its own routes, so a switch involving OpenVPN stops the
+        // old tunnel first.
+        if let current = activeState, current.tunnelKind == .openvpn || kind == .openvpn {
+            log("Switching from \(current.name) to \(name): stopping \(current.name) first")
+            cleanup(current, killProcess: true)
+        }
+        switch kind {
+        case .wireguard: try upWireGuard(name: name, configText: configText)
+        case .openvpn: try upOpenVPN(name: name, configText: configText)
+        }
+    }
+
+    private func upWireGuard(name: String, configText: String) throws {
         let overallStart = DispatchTime.now()
         let config = try TunnelConfig.parse(configText)
         let current = activeState
@@ -160,7 +195,8 @@ final class Engine {
             hostRoutes: pins,
             dnsBackup: dnsBackup,
             dns: config.interface.dns,
-            bypass: bypass
+            bypass: bypass,
+            kind: .wireguard
         )
         save(state)
         child = process
@@ -238,10 +274,143 @@ final class Engine {
         }
     }
 
-    private func terminateProcess(pid: Int32) {
+    // MARK: - OpenVPN
+
+    /// Spawns openvpn on the vetted config and waits until its route-up hook reports the
+    /// tunnel carrying traffic, then applies the DNS it was given.
+    private func upOpenVPN(name: String, configText: String) throws {
+        let overallStart = DispatchTime.now()
+        let config = try OpenVPNConfig.parse(configText)
+        for warning in config.warnings {
+            log("\(name): \(warning)")
+        }
+        let binary = helperDir + "/openvpn"
+        guard FileManager.default.isExecutableFile(atPath: binary) else {
+            throw HelperError("openvpn not found at \(binary) — reinstall the helper")
+        }
+        let hook: String
+        do {
+            hook = try OpenVPN.ensureHook(helperPath: helperPath)
+        } catch {
+            throw HelperError("Could not set up the OpenVPN hook: \(error.localizedDescription)")
+        }
+        // openvpn splits the route-up command on whitespace.
+        guard !hook.contains(where: \.isWhitespace) else {
+            throw HelperError("The helper's path contains spaces, which openvpn cannot call back into")
+        }
+
+        OpenVPN.removeFiles()
+        let runtimeConfig = try config.runtimeConfig()
+        guard FileManager.default.createFile(atPath: OpenVPN.configPath, contents: Data(runtimeConfig.utf8),
+                                             attributes: [.posixPermissions: 0o600]) else {
+            throw HelperError("Could not write the OpenVPN config to \(OpenVPN.configPath)")
+        }
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: binary)
+        // Options given after --config win over the config's own; none of these can appear
+        // in it anyway (OpenVPNConfig drops them).
+        process.arguments = [
+            "--config", OpenVPN.configPath,
+            "--script-security", "2",
+            "--route-up", hook,
+            "--dns-updown", hook,
+            "--status", OpenVPN.statusPath, "2",
+        ]
+        process.environment = ["PATH": "/usr/sbin:/sbin:/usr/bin:/bin"]
+        process.standardInput = FileHandle.nullDevice
+        do {
+            try process.run()
+        } catch {
+            OpenVPN.removeFiles()
+            throw HelperError("Could not start openvpn: \(error.localizedDescription)")
+        }
+        var lastStamp = phase("spawn openvpn", since: overallStart)
+
+        let server = config.remotes.first?.host ?? "the server"
+        let deadline = Date().addingTimeInterval(OpenVPN.connectTimeout)
+        var connection: OpenVPN.Connection?
+        while connection == nil {
+            connection = OpenVPN.readConnection()
+            if connection != nil { break }
+            if !process.isRunning {
+                OpenVPN.removeFiles()
+                throw HelperError("OpenVPN stopped before it connected to \(server). "
+                    + "The log (View Log) shows why, e.g. a rejected certificate.")
+            }
+            if Date() > deadline {
+                terminateProcess(pid: process.processIdentifier, grace: 6)
+                OpenVPN.removeFiles()
+                throw HelperError("OpenVPN could not connect to \(server) within "
+                    + "\(Int(OpenVPN.connectTimeout)) seconds. The log (View Log) shows how far it got.")
+            }
+            usleep(20_000)
+        }
+        guard let connection else { return }
+        lastStamp = phase("connect to \(connection.server ?? server) (\(connection.iface))", since: lastStamp)
+
+        // openvpn has read the config (it only does again on SIGHUP, which nothing sends),
+        // so the copy with the keys can go.
+        try? FileManager.default.removeItem(atPath: OpenVPN.configPath)
+
+        let dns = OpenVPN.readDNS() ?? []
+        var dnsBackup: DNSManager.Backup?
+        if !dns.isEmpty {
+            do {
+                dnsBackup = try DNSManager.apply(dns, backup: nil).backup
+            } catch {
+                log("Warning: could not set DNS: \(error.localizedDescription)")
+            }
+            _ = phase("apply DNS", since: lastStamp)
+        }
+
+        let state = ActiveState(
+            name: name,
+            pid: process.processIdentifier,
+            iface: connection.iface,
+            networks: connection.networks,
+            hostRoutes: [],
+            dnsBackup: dnsBackup,
+            dns: dns,
+            bypass: nil,
+            kind: .openvpn,
+            openvpn: OpenVPNSession(addresses: connection.addresses, server: connection.server,
+                                    redirectGateway: connection.redirectGateway,
+                                    connectedSince: Date().timeIntervalSince1970)
+        )
+        save(state)
+        child = process
+        watchForExit(pid: process.processIdentifier)
+        NetworkMonitor.announceChange()
+        _ = phase("total activation", since: overallStart)
+        log("Tunnel \(name) is up on \(connection.iface)"
+            + (connection.addresses.isEmpty ? "" : " with \(connection.addresses.joined(separator: ", "))"))
+    }
+
+    /// openvpn reconnects on its own (ping-restart, a new network) and may come back on
+    /// another interface or with other DNS; its hooks rewrite their files each time.
+    private func refreshOpenVPN(_ state: inout ActiveState) {
+        if let connection = OpenVPN.readConnection() {
+            if connection.iface != state.iface || connection.addresses != state.openvpn?.addresses {
+                log("OpenVPN reconnected: \(connection.iface) "
+                    + connection.addresses.joined(separator: ", "))
+            }
+            state.iface = connection.iface
+            state.networks = connection.networks
+            state.openvpn?.addresses = connection.addresses
+            state.openvpn?.server = connection.server
+            state.openvpn?.redirectGateway = connection.redirectGateway
+        }
+        if let dns = OpenVPN.readDNS() {
+            state.dns = dns
+        }
+    }
+
+    private func terminateProcess(pid: Int32, grace: TimeInterval = 2) {
         kill(pid, SIGTERM)
-        // wireguard-go exits within a few tens of ms; poll finely up to 2s.
-        for _ in 0..<200 {
+        // wireguard-go exits within a few tens of ms; openvpn first removes its routes and
+        // may tell the server it is leaving (explicit-exit-notify). Poll finely.
+        for _ in 0..<Int(grace * 100) {
             if kill(pid, 0) != 0 { break }
             usleep(10_000)
         }
@@ -265,6 +434,20 @@ final class Engine {
         lock.lock(); defer { lock.unlock() }
         guard var state = activeState, kill(state.pid, 0) == 0 else { return }
 
+        if state.tunnelKind == .openvpn {
+            // openvpn keeps its own routes (and the route to its server) current; only the
+            // DNS overlay is the helper's to maintain.
+            refreshOpenVPN(&state)
+            let network = NetworkMonitor.primaryIPv4Summary() ?? "no IPv4 network"
+            if network != lastNetwork {
+                log("Network: \(network)")
+                lastNetwork = network
+            }
+            reapplyDNS(&state)
+            save(state)
+            return
+        }
+
         // Logged on any change of the network itself, not just of the gateway: a new
         // address behind the same router needs the re-pin just as much.
         let network = NetworkMonitor.primaryIPv4Summary() ?? "no IPv4 network"
@@ -281,9 +464,16 @@ final class Engine {
                             endpoints: pins.map(\.dest))
         state.bypass = bypass
 
-        let dns = state.dns ?? (try? TunnelStore.read(name: state.name))
-            .flatMap { try? TunnelConfig.parse($0) }?.interface.dns ?? []
-        state.dns = dns
+        if state.dns == nil {
+            state.dns = (try? TunnelStore.read(name: state.name))
+                .flatMap { try? TunnelConfig.parse($0.config) }?.interface.dns ?? []
+        }
+        reapplyDNS(&state)
+        save(state)
+    }
+
+    private func reapplyDNS(_ state: inout ActiveState) {
+        let dns = state.dns ?? []
         if !dns.isEmpty {
             do {
                 let (backup, written) = try DNSManager.apply(dns, backup: state.dnsBackup)
@@ -295,13 +485,13 @@ final class Engine {
                 log("Warning: could not re-apply DNS: \(error.localizedDescription)")
             }
         }
-        save(state)
     }
 
     /// Applies a changed `HelperSettings.blockOutsideTunnel` to the active tunnel, if any.
     func applySettings() {
         lock.lock(); defer { lock.unlock() }
-        guard var state = activeState, kill(state.pid, 0) == 0 else { return }
+        // Blocking bypass traffic needs the endpoint pins only WireGuard tunnels have.
+        guard var state = activeState, state.tunnelKind == .wireguard, kill(state.pid, 0) == 0 else { return }
         var bypass = state.bypass ?? BypassState()
         enforceBypassPolicy(&bypass, families: NetworkSetup.fullTunnelFamilies(networks: state.networks),
                             endpoints: state.hostRoutes.map(\.dest))
@@ -410,6 +600,19 @@ final class Engine {
 
     func status() -> TunnelStatus? {
         guard let state = activeState else { return nil }
+        if state.tunnelKind == .openvpn {
+            var status = TunnelStatus(name: state.name, interfaceName: state.iface, kind: .openvpn)
+            status.addresses = state.openvpn?.addresses
+            status.server = state.openvpn?.server
+            status.redirectGateway = state.openvpn?.redirectGateway
+            status.connectedSince = state.openvpn?.connectedSince
+            status.dns = state.dns
+            if let traffic = OpenVPN.readTraffic() {
+                status.rxBytes = traffic.rx
+                status.txBytes = traffic.tx
+            }
+            return status
+        }
         guard FileManager.default.fileExists(atPath: UAPI.socketPath(iface: state.iface)) else { return nil }
         return try? UAPI.status(iface: state.iface, tunnelName: state.name)
     }
@@ -426,7 +629,10 @@ final class Engine {
         bypass.scopedDefaults = NetworkSetup.refreshScopedDefaults(bypass.scopedDefaults, desired: [])
         clearBypassRules(&bypass)
         if killProcess {
-            terminateProcess(pid: state.pid)
+            terminateProcess(pid: state.pid, grace: state.tunnelKind == .openvpn ? 6 : 2)
+        }
+        if state.tunnelKind == .openvpn {
+            OpenVPN.removeFiles()
         }
         // Routes bound to the utun disappear with the interface; only the pinned
         // endpoint host routes survive and must be deleted explicitly.

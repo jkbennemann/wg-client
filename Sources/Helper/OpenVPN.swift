@@ -1,0 +1,209 @@
+import Foundation
+import Shared
+
+/// The files an OpenVPN tunnel uses under the helper's root-only state directory, and the
+/// hook openvpn calls back into.
+///
+/// openvpn does its own ifconfig and routing (pushed routes, `redirect-gateway`, the host
+/// route to the server); the helper adds what it does for WireGuard tunnels too: DNS
+/// through the SystemConfiguration store, and keeping it there across network changes.
+/// openvpn reports in through two hooks that run this same binary under the name
+/// `openvpn-hook` (a symlink next to it; openvpn runs the dns-updown command as one path,
+/// without arguments): `--route-up` once the tunnel carries traffic (also after each
+/// reconnect), and `--dns-updown` with the DNS servers and domains it was given. Each
+/// writes the variables the helper needs to a file here; the helper never runs any
+/// other script.
+enum OpenVPN {
+    static let hookName = "openvpn-hook"
+
+    /// Whether this process was started by openvpn as its hook.
+    static var isHookInvocation: Bool {
+        URL(fileURLWithPath: CommandLine.arguments[0]).lastPathComponent == hookName
+    }
+
+    /// Points `<dir>/openvpn-hook` at the helper binary, fixing it up if needed.
+    static func ensureHook(helperPath: String) throws -> String {
+        let dir = URL(fileURLWithPath: helperPath).deletingLastPathComponent().path
+        let hook = dir + "/" + hookName
+        let target = URL(fileURLWithPath: helperPath).lastPathComponent
+        let fm = FileManager.default
+        if (try? fm.destinationOfSymbolicLink(atPath: hook)) != target {
+            try? fm.removeItem(atPath: hook)
+            try fm.createSymbolicLink(atPath: hook, withDestinationPath: target)
+        }
+        return hook
+    }
+
+    static let configPath = Engine.stateDir + "/openvpn.conf"
+    static let statusPath = Engine.stateDir + "/openvpn.status"
+    static let routeUpPath = Engine.stateDir + "/openvpn-route-up.json"
+    static let dnsPath = Engine.stateDir + "/openvpn-dns.json"
+
+    /// How long `up` waits for the first route-up before giving up on the server.
+    static let connectTimeout: TimeInterval = 20
+
+    static func removeFiles() {
+        for path in [configPath, statusPath, routeUpPath, dnsPath] {
+            try? FileManager.default.removeItem(atPath: path)
+        }
+    }
+
+    // MARK: - Hook (runs inside openvpn's child process)
+
+    /// Variables kept from openvpn's route-up environment. The rest (certificate subjects,
+    /// pushed options, …) is not needed and is not written anywhere.
+    private static let routeUpKeys: Set<String> = [
+        "dev", "ifconfig_local", "ifconfig_netmask", "ifconfig_remote", "ifconfig_ipv6_local",
+        "ifconfig_ipv6_netbits", "redirect_gateway", "trusted_ip", "trusted_ip6", "trusted_port",
+        "route_vpn_gateway",
+    ]
+
+    private static func keepRouteUpKey(_ key: String) -> Bool {
+        routeUpKeys.contains(key) || key.hasPrefix("route_network_") || key.hasPrefix("route_netmask_")
+            || key.hasPrefix("route_ipv6_network_")
+    }
+
+    /// Entry point when started as `openvpn-hook`. Always exits 0: a failing hook would
+    /// only make openvpn log a warning.
+    static func runHook() -> Int32 {
+        let env = ProcessInfo.processInfo.environment
+        switch env["script_type"] {
+        case "route-up":
+            write(env.filter { keepRouteUpKey($0.key) }, to: routeUpPath)
+        case "dns-up":
+            write(env.filter { $0.key == "dev" || $0.key.hasPrefix("dns_") }, to: dnsPath)
+        case "dns-down":
+            try? FileManager.default.removeItem(atPath: dnsPath)
+            return 0
+        default:
+            return 0
+        }
+        // A reconnect can bring a new interface, address or DNS: have the helper reconcile.
+        NetworkMonitor.announceChange()
+        return 0
+    }
+
+    private static func write(_ vars: [String: String], to path: String) {
+        guard let data = try? JSONEncoder().encode(vars) else { return }
+        let temp = path + ".tmp"
+        FileManager.default.createFile(atPath: temp, contents: data, attributes: [.posixPermissions: 0o600])
+        _ = rename(temp, path)
+    }
+
+    // MARK: - Reading what the hooks wrote
+
+    struct Connection {
+        var iface: String
+        var addresses: [String]
+        var networks: [String]
+        var redirectGateway: Bool
+        var server: String?
+    }
+
+    static func readConnection() -> Connection? {
+        guard let vars = read(routeUpPath), let dev = vars["dev"], dev.hasPrefix("utun") || dev.hasPrefix("tun") else {
+            return nil
+        }
+        var addresses: [String] = []
+        if let local = vars["ifconfig_local"] {
+            // In subnet topology ifconfig_netmask is the mask; in net30/p2p it is absent.
+            if let mask = vars["ifconfig_netmask"] {
+                addresses.append(OpenVPNConfig.cidr(network: local, netmask: mask))
+            } else {
+                addresses.append(local)
+            }
+        }
+        if let local6 = vars["ifconfig_ipv6_local"] {
+            addresses.append(local6 + (vars["ifconfig_ipv6_netbits"].map { "/\($0)" } ?? ""))
+        }
+
+        var networks: [String] = []
+        let redirect = (vars["redirect_gateway"].flatMap { Int($0) } ?? 0) != 0
+        if redirect { networks.append("0.0.0.0/0") }
+        for index in 1... {
+            guard let network = vars["route_network_\(index)"] else { break }
+            networks.append(OpenVPNConfig.cidr(network: network, netmask: vars["route_netmask_\(index)"]))
+        }
+        for index in 1... {
+            guard let network = vars["route_ipv6_network_\(index)"] else { break }
+            networks.append(network)
+        }
+
+        var server: String?
+        if let ip = vars["trusted_ip"] ?? vars["trusted_ip6"] {
+            let host = ip.contains(":") ? "[\(ip)]" : ip
+            server = host + (vars["trusted_port"].map { ":\($0)" } ?? "")
+        }
+        return Connection(iface: dev, addresses: addresses, networks: networks, redirectGateway: redirect,
+                          server: server)
+    }
+
+    /// DNS servers and search domains from the last dns-up, in the `DNS =` form DNSManager
+    /// takes (addresses and names mixed). nil if openvpn reported no DNS.
+    static func readDNS() -> [String]? {
+        guard let vars = read(dnsPath) else { return nil }
+        // Servers by priority (dns_server_<n>_address_<m>); the first one with addresses wins,
+        // as macOS has one resolver list per service.
+        var servers: [String] = []
+        let serverIndexes = Set(vars.keys.compactMap { key -> Int? in
+            guard key.hasPrefix("dns_server_"), key.contains("_address_") else { return nil }
+            return Int(key.dropFirst("dns_server_".count).prefix { $0.isNumber })
+        }).sorted()
+        for n in serverIndexes {
+            for m in 1... {
+                guard let address = vars["dns_server_\(n)_address_\(m)"] else { break }
+                if isIPAddress(address) { servers.append(address) }
+            }
+            if !servers.isEmpty { break }
+        }
+        var domains: [String] = []
+        for index in 1... {
+            guard let domain = vars["dns_search_domain_\(index)"] else { break }
+            if isDomain(domain) { domains.append(domain) }
+        }
+        // Split DNS (resolve-domains): macOS would want a supplemental resolver here; until
+        // then the domains are searched and the server answers everything, as with DNS = in
+        // a WireGuard config.
+        for key in vars.keys.sorted() where key.contains("_resolve_domain_") {
+            if let domain = vars[key], isDomain(domain), !domains.contains(domain) { domains.append(domain) }
+        }
+        return servers.isEmpty ? nil : servers + domains
+    }
+
+    /// Bytes received and sent through the tunnel, from openvpn's `--status` file.
+    static func readTraffic() -> (rx: UInt64, tx: UInt64)? {
+        guard let text = try? String(contentsOfFile: statusPath, encoding: .utf8) else { return nil }
+        var rx: UInt64?
+        var tx: UInt64?
+        for line in text.components(separatedBy: .newlines) {
+            let parts = line.split(separator: ",", maxSplits: 1).map(String.init)
+            guard parts.count == 2, let value = UInt64(parts[1]) else { continue }
+            switch parts[0] {
+            case "TUN/TAP write bytes": rx = value  // written to the tunnel = delivered to this Mac
+            case "TUN/TAP read bytes": tx = value
+            default: break
+            }
+        }
+        guard let rx, let tx else { return nil }
+        return (rx, tx)
+    }
+
+    private static func read(_ path: String) -> [String: String]? {
+        guard let data = FileManager.default.contents(atPath: path) else { return nil }
+        return try? JSONDecoder().decode([String: String].self, from: data)
+    }
+
+    private static func isIPAddress(_ value: String) -> Bool {
+        var v4 = in_addr()
+        var v6 = in6_addr()
+        return inet_pton(AF_INET, value, &v4) == 1 || inet_pton(AF_INET6, value, &v6) == 1
+    }
+
+    private static let domainCharacters = CharacterSet(charactersIn:
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-.")
+
+    private static func isDomain(_ value: String) -> Bool {
+        !value.isEmpty && value.count <= 253 && !value.hasPrefix("-")
+            && value.unicodeScalars.allSatisfy(domainCharacters.contains)
+    }
+}

@@ -1,15 +1,17 @@
 # WG Client for macOS
 
 An open-source, App Store-free client for [WireGuard](https://www.wireguard.com/)
-on macOS. It lives in the menu bar, imports standard `wg-quick` style `.conf`
-files, supports multiple tunnels, and switches between them with a make-before-break
-handover.
+and [OpenVPN](https://openvpn.net/community/) on macOS. It lives in the menu bar,
+imports standard `wg-quick` style `.conf` files and OpenVPN `.ovpn` client configs,
+supports multiple tunnels, and switches between them (WireGuard to WireGuard with a
+make-before-break handover).
 
 No Apple ID or App Store access is required, and it does not depend on the
-(outdated) Homebrew `wireguard-tools`.
+(outdated) Homebrew `wireguard-tools` or on a separately installed OpenVPN.
 
-> WireGuard is a registered trademark of Jason A. Donenfeld. This is an independent,
-> unofficial project and is **not** affiliated with or endorsed by WireGuard LLC.
+> WireGuard is a registered trademark of Jason A. Donenfeld. OpenVPN is a registered
+> trademark of OpenVPN Inc. This is an independent, unofficial project and is **not**
+> affiliated with or endorsed by WireGuard LLC or OpenVPN Inc.
 
 ## Install
 
@@ -34,6 +36,7 @@ configs).
 │  (WireGuardClient) │  JSON requests   │  (launchd daemon, root)  │
 └────────────────────┘                  │  • stores tunnel configs │
                                         │  • spawns wireguard-go   │
+                                        │    or openvpn            │
                                         │  • addresses, routes, DNS│
                                         └──────────────────────────┘
 ```
@@ -47,6 +50,9 @@ configs).
   pinned endpoint route), and sets DNS by writing directly to the
   SystemConfiguration dynamic store — the same things `wg-quick` would do,
   implemented natively and without slow per-service `networksetup` subprocesses.
+- For OpenVPN tunnels the helper runs the bundled `openvpn` (see
+  [OpenVPN](#openvpn)), which sets up its own addresses and routes; the helper
+  applies the DNS servers it reports the same way as for WireGuard.
 - Requests to the helper are only accepted from root or the **current console
   user** (checked via `getpeereid`). Configs (private keys) are stored root-only
   in `/Library/Application Support/WGClient/tunnels`.
@@ -54,15 +60,30 @@ configs).
 
 ## Building
 
-Requirements: macOS 13+, Xcode Command Line Tools. Go is only needed if
-`wireguard-go` isn't already installed via Homebrew (the build script builds it
-from source automatically when Go is available).
+Requirements: macOS 13+, Xcode Command Line Tools, Go.
 
 ```sh
 ./scripts/build-app.sh
 ```
 
 This produces `dist/WG Client.app` (ad-hoc signed). Copy it to `/Applications`.
+
+The two bundled programs are built from pinned sources, each by its own script that
+skips the build while `dist/deps` already holds a matching binary:
+
+- `scripts/build-wireguard-go.sh`: wireguard-go at a pinned upstream commit, with its
+  `golang.org/x` dependencies raised to pinned releases (upstream's `go.mod` lags
+  behind) and built with a pinned Go toolchain (`GOTOOLCHAIN` downloads it, verified
+  against the Go checksum database). The Go standard library is compiled into the
+  binary, so the toolchain version matters for security fixes too.
+- `scripts/build-openvpn.sh`: OpenVPN linked statically against OpenSSL (LTS line),
+  both from release tarballs checked against pinned SHA-256 sums. The binary links
+  nothing outside macOS itself, since the helper runs it as root and it must not load
+  libraries from a user-writable place such as the Homebrew prefix.
+
+To take a security update, bump the pins at the top of the script and rebuild. To
+check the Go side for known vulnerabilities:
+`go run golang.org/x/vuln/cmd/govulncheck@latest -mode=binary dist/deps/wireguard-go`.
 
 ## Releasing
 
@@ -121,8 +142,8 @@ users an admin prompt.
 
 1. Launch the app — a network icon appears in the menu bar.
 2. On first launch it offers to install the helper (one admin prompt).
-3. Import tunnels via **Import Tunnel(s) from File…** (multiple `.conf` files
-   at once) or the **+** button in **Manage Tunnels**.
+3. Import tunnels via **Import Tunnel(s) from File…** (multiple `.conf` / `.ovpn`
+   files at once) or the **+** button in **Manage Tunnels**.
 4. Click a tunnel name in the menu to activate it; click the active one (or
    **Deactivate**) to disconnect. Activating another tunnel switches directly.
 5. **Manage Tunnels** shows interface/peer details, live handshake and transfer
@@ -152,6 +173,37 @@ domains), `MTU`, `ListenPort`, `PublicKey`, `PresharedKey`, `AllowedIPs`,
 `Endpoint`, `PersistentKeepalive`. `PreUp`/`PostUp`/`PreDown`/`PostDown`
 scripts are deliberately **not** executed (the helper runs as root) and are
 ignored with a warning.
+
+## OpenVPN
+
+`.ovpn` client configs are imported like WireGuard ones; the tunnel name is the
+file name. The helper runs OpenVPN 2.7 (bundled, built from source with OpenSSL;
+license texts and source locations are in the app's `Contents/Resources/licenses`).
+
+Because the helper runs `openvpn` as root and an `.ovpn` file can name programs to
+run and files to read or write, configs are checked on import and on every
+connect, and `openvpn` only ever reads a copy rewritten from the vetted options:
+
+- Certificates and keys must be **embedded** (`<ca>…</ca>`, `<cert>`, `<key>`,
+  `<tls-auth>`, `<tls-crypt>`, `<tls-crypt-v2>`, `<pkcs12>`, …). Options pointing at
+  other files are refused.
+- Scripts and plugins (`up`, `down`, `route-up`, `script-security`, `plugin`, …),
+  logging and daemon options (`log`, `status`, `daemon`, `user`, `group`,
+  `management`, …) and Windows-only options are **ignored** with a warning (shown in
+  Manage Tunnels), like `PostUp` in WireGuard configs. Commands that verify the
+  server (`tls-verify`) are refused, since ignoring them would weaken the check.
+- Unknown options are refused. `setenv opt` and `ignore-unknown-option` work as in
+  OpenVPN.
+- Only routed tunnels (`dev tun`) work; macOS has no TAP devices.
+- `verb` is capped at 4: higher levels log key material, and the log is readable.
+- Username/password login needs the credentials embedded as an `<auth-user-pass>`
+  block (username, then password, one per line); there is no prompt yet.
+
+DNS servers and search domains the server pushes (`dhcp-option DNS`/`DOMAIN` or
+`dns`) are applied like a WireGuard `DNS =` line and kept across network changes.
+Connecting waits up to 20 s for the server; the log (**View Log**) has OpenVPN's
+own output. A switch from or to an OpenVPN tunnel stops the old tunnel first
+instead of handing over.
 
 ## Updating & uninstalling
 
@@ -281,3 +333,7 @@ list optimistically before the helper round-trip completes.
   out (typically 10–30 s for WebSockets and Node apps). Chromium-based apps drop
   their pooled HTTP connections right away, since the helper announces each change.
 - No on-demand activation.
+- OpenVPN: **Block Traffic Outside the Tunnel** only applies to WireGuard tunnels.
+  Split DNS (`dns server … resolve-domains`) is applied as ordinary DNS: the
+  server's resolver answers all lookups, not just those domains. No prompts for
+  passwords, challenge/response or private-key passphrases.

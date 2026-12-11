@@ -54,6 +54,9 @@ struct ManageTunnelsView: View {
                         Text(tunnel.name)
                             .lineLimit(1)
                         Spacer()
+                        Text(tunnel.tunnelKind.displayName)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
                     }
                     .tag(tunnel.name)
                     .contextMenu {
@@ -136,58 +139,11 @@ struct ManageTunnelsView: View {
     }
 
     private func tunnelDetail(info: TunnelInfo) -> some View {
-        let parsed = configText.flatMap { try? TunnelConfig.parse($0) }
-        return ScrollView {
+        ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                GroupBox(label: Text("Interface: \(info.name)").bold()) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        row("Status", info.isActive ? "Active" : "Inactive")
-                        if let publicKey = parsed?.interface.publicKey {
-                            row("Public key", publicKey, monospaced: true)
-                        }
-                        if let addresses = parsed?.interface.addresses, !addresses.isEmpty {
-                            row("Addresses", addresses.joined(separator: ", "))
-                        }
-                        if let dns = parsed?.interface.dns, !dns.isEmpty {
-                            row("DNS servers", dns.joined(separator: ", "))
-                        }
-                        if let port = parsed?.interface.listenPort {
-                            row("Listen port", String(port))
-                        }
-                        if let mtu = parsed?.interface.mtu {
-                            row("MTU", String(mtu))
-                        }
-                        if info.isActive, let iface = state.activeStatus?.interfaceName {
-                            row("System interface", iface)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(6)
-                }
-
-                ForEach(Array((parsed?.peers ?? []).enumerated()), id: \.offset) { _, peer in
-                    GroupBox(label: Text("Peer").bold()) {
-                        VStack(alignment: .leading, spacing: 6) {
-                            row("Public key", peer.publicKey, monospaced: true)
-                            if !peer.allowedIPs.isEmpty {
-                                row("Allowed IPs", peer.allowedIPs.joined(separator: ", "))
-                            }
-                            if let endpoint = peer.endpoint {
-                                row("Endpoint", endpoint)
-                            }
-                            if let keepalive = peer.persistentKeepalive {
-                                row("Keepalive", "every \(keepalive) seconds")
-                            }
-                            if info.isActive, let live = liveStatus(for: peer) {
-                                if let handshake = live.lastHandshake {
-                                    row("Latest handshake", relativeTime(handshake))
-                                }
-                                row("Transfer", "\(formatBytes(live.rxBytes)) received, \(formatBytes(live.txBytes)) sent")
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(6)
-                    }
+                switch info.tunnelKind {
+                case .wireguard: wireGuardSections(info: info)
+                case .openvpn: openVPNSections(info: info)
                 }
 
                 if configText == nil {
@@ -217,6 +173,125 @@ struct ManageTunnelsView: View {
         }
         .sheet(isPresented: $showEditSheet) {
             editSheet(name: info.name)
+        }
+    }
+
+    @ViewBuilder
+    private func wireGuardSections(info: TunnelInfo) -> some View {
+        let parsed = configText.flatMap { try? TunnelConfig.parse($0) }
+        GroupBox(label: Text("Interface: \(info.name)").bold()) {
+            VStack(alignment: .leading, spacing: 6) {
+                row("Status", info.isActive ? "Active" : "Inactive")
+                if let publicKey = parsed?.interface.publicKey {
+                    row("Public key", publicKey, monospaced: true)
+                }
+                if let addresses = parsed?.interface.addresses, !addresses.isEmpty {
+                    row("Addresses", addresses.joined(separator: ", "))
+                }
+                if let dns = parsed?.interface.dns, !dns.isEmpty {
+                    row("DNS servers", dns.joined(separator: ", "))
+                }
+                if let port = parsed?.interface.listenPort {
+                    row("Listen port", String(port))
+                }
+                if let mtu = parsed?.interface.mtu {
+                    row("MTU", String(mtu))
+                }
+                if info.isActive, let iface = state.activeStatus?.interfaceName {
+                    row("System interface", iface)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(6)
+        }
+
+        ForEach(Array((parsed?.peers ?? []).enumerated()), id: \.offset) { _, peer in
+            GroupBox(label: Text("Peer").bold()) {
+                VStack(alignment: .leading, spacing: 6) {
+                    row("Public key", peer.publicKey, monospaced: true)
+                    if !peer.allowedIPs.isEmpty {
+                        row("Allowed IPs", peer.allowedIPs.joined(separator: ", "))
+                    }
+                    if let endpoint = peer.endpoint {
+                        row("Endpoint", endpoint)
+                    }
+                    if let keepalive = peer.persistentKeepalive {
+                        row("Keepalive", "every \(keepalive) seconds")
+                    }
+                    if info.isActive, let live = liveStatus(for: peer) {
+                        if let handshake = live.lastHandshake {
+                            row("Latest handshake", relativeTime(handshake))
+                        }
+                        row("Transfer", "\(formatBytes(live.rxBytes)) received, \(formatBytes(live.txBytes)) sent")
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(6)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func openVPNSections(info: TunnelInfo) -> some View {
+        let parsed = configText.flatMap { try? OpenVPNConfig.parse($0) }
+        let live = info.isActive && state.activeStatus?.kind == .openvpn ? state.activeStatus : nil
+
+        GroupBox(label: Text("OpenVPN: \(info.name)").bold()) {
+            VStack(alignment: .leading, spacing: 6) {
+                row("Status", info.isActive ? "Active" : "Inactive")
+                if let live {
+                    if let server = live.server { row("Connected to", server) }
+                    if let since = live.connectedSince { row("Connected", relativeTime(since)) }
+                    if let addresses = live.addresses, !addresses.isEmpty {
+                        row("Addresses", addresses.joined(separator: ", "))
+                    }
+                    if let iface = live.interfaceName { row("System interface", iface) }
+                    if live.redirectGateway == true {
+                        row("Routes", "All traffic" + (state.activeNetworks.count > 1 ? " and " + state.activeNetworks.dropFirst().joined(separator: ", ") : ""))
+                    } else if !state.activeNetworks.isEmpty {
+                        row("Routes", state.activeNetworks.joined(separator: ", "))
+                    }
+                    if let dns = live.dns, !dns.isEmpty { row("DNS", dns.joined(separator: ", ")) }
+                    if let rx = live.rxBytes, let tx = live.txBytes {
+                        row("Transfer", "\(formatBytes(rx)) received, \(formatBytes(tx)) sent")
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(6)
+        }
+
+        if let parsed {
+            GroupBox(label: Text("Configuration").bold()) {
+                VStack(alignment: .leading, spacing: 6) {
+                    row("Server", parsed.remotes.map { remote in
+                        var text = remote.host + " port \(remote.port ?? parsed.port ?? 1194)"
+                        text += " (" + (remote.proto ?? parsed.proto ?? "udp").uppercased() + ")"
+                        return text
+                    }.joined(separator: "\n"))
+                    if let serverName = parsed.serverName { row("Server name", serverName) }
+                    if !parsed.dataCiphers.isEmpty { row("Data ciphers", parsed.dataCiphers.joined(separator: ", ")) }
+                    if !parsed.embedded.isEmpty { row("Embedded", parsed.embedded.joined(separator: ", ")) }
+                    if parsed.redirectGateway {
+                        row("Routes", "All traffic")
+                    } else if !parsed.routes.isEmpty {
+                        row("Routes", parsed.routes.joined(separator: ", "))
+                    } else {
+                        row("Routes", "As pushed by the server")
+                    }
+                    if !parsed.dns.isEmpty { row("DNS", parsed.dns.joined(separator: ", ")) }
+                    ForEach(parsed.warnings, id: \.self) { warning in
+                        Text(warning)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(6)
+            }
+        } else if configText != nil {
+            Text("The configuration could not be read; Edit shows the problem when saving.")
+                .foregroundColor(.secondary)
         }
     }
 
@@ -307,7 +382,7 @@ struct ManageTunnelsView: View {
         configText = nil
         guard let name else { return }
         DispatchQueue.global().async {
-            let text = try? HelperClient.getConfig(name)
+            let text = try? HelperClient.getConfig(name).config
             DispatchQueue.main.async {
                 if selection == name { configText = text }
             }

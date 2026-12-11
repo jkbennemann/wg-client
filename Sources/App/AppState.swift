@@ -165,7 +165,8 @@ final class TunnelController {
         for url in urls {
             let name = TunnelConfig.sanitizeName(url.lastPathComponent)
             if !name.isEmpty, !state.tunnels.contains(where: { $0.name == name }) {
-                state.tunnels.append(TunnelInfo(name: name, isActive: false))
+                let kind: TunnelKind = url.pathExtension.lowercased() == "ovpn" ? .openvpn : .wireguard
+                state.tunnels.append(TunnelInfo(name: name, isActive: false, kind: kind))
             }
         }
         state.tunnels.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
@@ -177,8 +178,9 @@ final class TunnelController {
                 do {
                     guard !name.isEmpty else { throw ConfigError("Cannot derive a tunnel name from \(url.lastPathComponent)") }
                     let text = try String(contentsOf: url, encoding: .utf8)
-                    _ = try TunnelConfig.parse(text)
-                    try HelperClient.importTunnel(name: name, config: text)
+                    let kind = TunnelKind.detect(fileName: url.lastPathComponent, text: text)
+                    try kind.validate(text)
+                    try HelperClient.importTunnel(name: name, config: text, kind: kind)
                 } catch {
                     errors.append("\(url.lastPathComponent): \(error.localizedDescription)")
                 }

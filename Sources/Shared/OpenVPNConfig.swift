@@ -1,0 +1,450 @@
+import Foundation
+
+/// An OpenVPN client config (`.ovpn`), validated for running under the root helper.
+///
+/// The helper runs `openvpn` as root, and an `.ovpn` can name scripts to execute (`up`,
+/// `route-up`, `tls-verify`, …), plugins to load, and files to read or write anywhere.
+/// So only options known to be safe pass: scripts, plugins and logging/daemon options
+/// are dropped with a warning (like `PostUp` in WireGuard configs), anything unknown is
+/// refused, and certificates and keys must be embedded (`<ca>…</ca>`) rather than point
+/// at other files. `runtimeConfig()` then writes the vetted options back out in a form
+/// whose parse by openvpn is the same as ours, and that is the only text openvpn reads.
+///
+/// Parsing follows openvpn's own `parse_line` / `read_inline_file` (options_parse.c in
+/// OpenVPN 2.7): whitespace-separated tokens, `"…"` with backslash escapes, `'…'` taken
+/// literally, `#` or `;` at the start of a token begins a comment, and `<tag>` alone on a
+/// line opens an embedded block that ends at the first line starting with `</tag>`.
+public struct OpenVPNConfig {
+    public struct Remote: Hashable {
+        public var host: String
+        public var port: Int?
+        public var proto: String?
+
+        public var description: String {
+            var text = host
+            if let port { text += " port \(port)" }
+            if let proto { text += " (\(proto.uppercased()))" }
+            return text
+        }
+    }
+
+    enum Item {
+        case option(name: String, args: [String])
+        case block(name: String, lines: [String])
+        case connection([Item])
+    }
+
+    private(set) var items: [Item] = []
+    public private(set) var remotes: [Remote] = []
+    public private(set) var proto: String?
+    public private(set) var port: Int?
+    public private(set) var device: String?
+    public private(set) var dataCiphers: [String] = []
+    /// The server certificate name the client insists on (`verify-x509-name`).
+    public private(set) var serverName: String?
+    /// Names of the embedded blocks, e.g. ["ca", "cert", "key", "tls-crypt-v2"]. Never contents.
+    public private(set) var embedded: [String] = []
+    /// Routes set by the config itself (CIDR where possible); servers usually push more.
+    public private(set) var routes: [String] = []
+    public private(set) var redirectGateway = false
+    public private(set) var dns: [String] = []
+    public private(set) var warnings: [String] = []
+
+    /// Longest line openvpn reads in one piece (OPTION_LINE_SIZE is 256 including the
+    /// newline); longer lines are split, and the rest is parsed as a line of its own.
+    static let maxLineLength = 250
+    /// openvpn reads at most MAX_PARMS (16) tokens per line and drops the rest silently.
+    static let maxTokens = 15
+
+    // MARK: - Option policy
+
+    /// Kept as written (args checked where noted in `apply`).
+    static let allowed: Set<String> = [
+        "client", "tls-client", "pull", "nobind", "bind", "local", "lport", "rport", "port",
+        "proto", "proto-force", "remote", "remote-random", "remote-random-hostname",
+        "resolv-retry", "float", "persist-key", "persist-tun", "persist-remote-ip",
+        "persist-local-ip", "auth-nocache", "mute", "mute-replay-warnings", "replay-window",
+        "verb", "dev", "dev-type", "topology", "connect-retry", "connect-retry-max",
+        "connect-timeout", "server-poll-timeout", "explicit-exit-notify", "keepalive", "ping",
+        "ping-restart", "ping-exit", "ping-timer-rem", "hand-window", "tran-window", "inactive",
+        "single-session", "tls-exit", "reneg-sec", "reneg-bytes", "reneg-pkts",
+        "remote-cert-tls", "verify-x509-name", "remote-cert-ku", "remote-cert-eku",
+        "ns-cert-type", "verify-hash", "peer-fingerprint", "x509-track", "tls-version-min",
+        "tls-version-max", "tls-cipher", "tls-ciphersuites", "tls-groups", "tls-cert-profile",
+        "ecdh-curve", "data-ciphers", "data-ciphers-fallback", "ncp-ciphers", "ncp-disable",
+        "cipher", "auth", "key-direction", "tls-timeout", "tun-mtu", "tun-mtu-extra",
+        "tun-mtu-max", "link-mtu", "mssfix", "fragment", "mtu-disc", "mtu-test", "sndbuf",
+        "rcvbuf", "txqueuelen", "fast-io", "route", "route-ipv6", "route-gateway",
+        "route-metric", "route-delay", "route-nopull", "redirect-gateway", "redirect-private",
+        "block-ipv6", "allow-pull-fqdn", "allow-recursive-routing", "pull-filter",
+        "dhcp-option", "dns", "compress", "comp-lzo", "allow-compression", "auth-retry",
+        "push-peer-info", "setenv-safe", "ifconfig", "ifconfig-ipv6", "ifconfig-nowarn",
+        "up-delay", "http-proxy", "http-proxy-option", "socks-proxy", "echo", "disable-dco",
+    ]
+
+    /// Dropped with a warning: they run programs as root, or manage things the helper owns
+    /// (logging, privileges, the process itself), or only mean something on Windows.
+    static let dropped: [String: String] = {
+        var reasons: [String: String] = [:]
+        for name in ["up", "down", "route-up", "route-pre-down", "ipchange", "up-restart",
+                     "down-pre", "script-security", "plugin", "dns-updown"] {
+            reasons[name] = "scripts and plugins are not run (the helper runs as root)"
+        }
+        for name in ["log", "log-append", "status", "status-version", "writepid", "daemon",
+                     "syslog", "user", "group", "cd", "chroot", "tmp-dir", "machine-readable-output",
+                     "suppress-timestamps", "route-noexec", "ifconfig-noexec", "management",
+                     "management-hold", "management-query-passwords", "management-client",
+                     "management-signal", "management-forget-disconnect", "management-up-down",
+                     "management-log-cache", "management-client-user", "management-client-group",
+                     "management-external-key", "management-external-cert", "auth-user-pass-optional"] {
+            reasons[name] = "the helper manages this itself"
+        }
+        for name in ["block-outside-dns", "register-dns", "ip-win32", "route-method", "dhcp-renew",
+                     "dhcp-release", "dhcp-pre-release", "tap-sleep", "show-net-up", "windows-driver",
+                     "allow-nonadmin", "service", "pause-exit", "win-sys"] {
+            reasons[name] = "Windows only"
+        }
+        for name in ["tun-ipv6", "max-routes", "key-method"] {
+            reasons[name] = "obsolete"
+        }
+        return reasons
+    }()
+
+    /// Options whose argument names a file. Only the embedded form is accepted.
+    static let fileOptions: Set<String> = [
+        "ca", "cert", "key", "tls-auth", "tls-crypt", "tls-crypt-v2", "extra-certs",
+        "crl-verify", "pkcs12", "dh", "secret", "capath", "http-proxy-user-pass",
+    ]
+
+    /// Embedded blocks accepted (besides `<connection>`).
+    static let allowedBlocks: Set<String> = [
+        "ca", "cert", "key", "tls-auth", "tls-crypt", "tls-crypt-v2", "extra-certs",
+        "crl-verify", "pkcs12", "peer-fingerprint", "auth-user-pass", "http-proxy-user-pass",
+    ]
+
+    // MARK: - Parsing
+
+    public static func parse(_ text: String) throws -> OpenVPNConfig {
+        guard !text.contains("\0") else { throw ConfigError("The file contains NUL bytes; not an OpenVPN config") }
+        var lines = text.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .components(separatedBy: "\n")
+        if let first = lines.first, first.hasPrefix("\u{FEFF}") {
+            lines[0] = String(first.dropFirst())
+        }
+
+        var config = OpenVPNConfig()
+        var ignorable = Set<String>()
+        var index = 0
+        config.items = try config.parseItems(lines: lines, index: &index, lineOffset: 0,
+                                             inConnection: false, ignorable: &ignorable)
+
+        guard config.items.contains(where: {
+            if case .option(let name, _) = $0 { return name == "client" || name == "tls-client" }
+            return false
+        }) else {
+            throw ConfigError("Not an OpenVPN client config (no “client” line)")
+        }
+        guard !config.remotes.isEmpty else {
+            throw ConfigError("The config names no server (no “remote” line)")
+        }
+        // Whatever openvpn could not read back as written (overlong lines) fails at import.
+        _ = try config.runtimeConfig()
+        return config
+    }
+
+    private mutating func parseItems(lines: [String], index: inout Int, lineOffset: Int,
+                                     inConnection: Bool, ignorable: inout Set<String>) throws -> [Item] {
+        var items: [Item] = []
+        while index < lines.count {
+            let lineNumber = lineOffset + index + 1
+            let line = lines[index]
+            index += 1
+            let tokens = try Self.tokenize(line, lineNumber: lineNumber)
+            guard var name = tokens.first else { continue }
+            if name.count >= 3, name.hasPrefix("--") { name.removeFirst(2) }
+
+            // `<tag>` alone on a line: an embedded block.
+            if tokens.count == 1, name.count > 2, name.hasPrefix("<"), name.hasSuffix(">") {
+                let tag = String(name.dropFirst().dropLast())
+                var content: [String] = []
+                var closed = false
+                while index < lines.count {
+                    let blockLine = lines[index]
+                    index += 1
+                    if blockLine.drop(while: { $0 == " " || $0 == "\t" }).hasPrefix("</\(tag)>") {
+                        closed = true
+                        break
+                    }
+                    // PEM, base64 and hex never contain "<". Refusing it means no line inside
+                    // a block can end it early or open another one, however openvpn splits lines.
+                    guard !blockLine.contains("<") else {
+                        throw ConfigError("Unexpected “<” inside <\(tag)> (line \(lineOffset + index))")
+                    }
+                    content.append(blockLine)
+                }
+                guard closed else { throw ConfigError("<\(tag)> is never closed (missing </\(tag)>)") }
+
+                if tag == "connection" {
+                    guard !inConnection else { throw ConfigError("Nested <connection> blocks (line \(lineNumber))") }
+                    var innerIndex = 0
+                    let inner = try parseItems(lines: content, index: &innerIndex, lineOffset: lineNumber,
+                                               inConnection: true, ignorable: &ignorable)
+                    items.append(.connection(inner))
+                } else {
+                    guard !inConnection, Self.allowedBlocks.contains(tag) else {
+                        throw ConfigError("Embedded <\(tag)> blocks are not supported (line \(lineNumber))")
+                    }
+                    guard content.contains(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) else {
+                        throw ConfigError("<\(tag)> is empty (line \(lineNumber))")
+                    }
+                    if !embedded.contains(tag) { embedded.append(tag) }
+                    items.append(.block(name: tag, lines: content))
+                }
+                continue
+            }
+
+            if let item = try apply(name: name, args: Array(tokens.dropFirst()), lineNumber: lineNumber,
+                                    ignorable: &ignorable) {
+                items.append(item)
+            }
+        }
+        return items
+    }
+
+    /// Checks one option against the policy and records what the UI shows about it.
+    /// Returns the item to keep, or nil when the option is dropped.
+    private mutating func apply(name: String, args: [String], lineNumber: Int,
+                                ignorable: inout Set<String>) throws -> Item? {
+        let line = "line \(lineNumber)"
+        guard args.count < Self.maxTokens else {
+            throw ConfigError("Too many arguments for “\(name)” (\(line))")
+        }
+
+        if let reason = Self.dropped[name] {
+            warnings.append("Ignored “\(name)” (\(line)): \(reason)")
+            return nil
+        }
+
+        switch name {
+        case "setenv":
+            // `setenv opt X …` marks X as optional: openvpn runs it if it knows it, so it
+            // gets the same scrutiny as a plain X, except that an unknown X is skipped.
+            if args.first == "opt", args.count >= 2 {
+                var optional = ignorable
+                optional.insert(args[1])
+                return try apply(name: args[1], args: Array(args.dropFirst(2)), lineNumber: lineNumber,
+                                 ignorable: &optional)
+            }
+            // Other variables only reach scripts, and none run.
+            if args.first != "FORWARD_COMPATIBLE" {
+                warnings.append("Ignored “setenv” (\(line)): scripts are not run")
+            }
+            return nil
+        case "ignore-unknown-option":
+            ignorable.formUnion(args)
+            return nil
+        case "config":
+            throw ConfigError("“config” includes another file (\(line)); merge it into this one")
+        case "tls-verify", "auth-user-pass-verify", "client-connect", "client-disconnect", "learn-address":
+            throw ConfigError("“\(name)” runs a command (\(line)), which is not supported")
+        case "auth-user-pass":
+            if args.isEmpty || args.first == "username-only" {
+                throw ConfigError("This config asks for a username and password (auth-user-pass, \(line)). "
+                    + "Entering credentials is not supported yet; embed them in an <auth-user-pass> block "
+                    + "(username on the first line, password on the second) to use it")
+            }
+            throw ConfigError("“auth-user-pass” points to a file (\(line)); embed it as an <auth-user-pass> block instead")
+        case "askpass", "static-challenge":
+            throw ConfigError("“\(name)” needs interactive input (\(line)), which is not supported yet")
+        case _ where Self.fileOptions.contains(name):
+            throw ConfigError("“\(name)” points to a file (\(line)). Embed its contents in the config "
+                + "instead: <\(name)> … </\(name)>")
+        default:
+            break
+        }
+
+        guard Self.allowed.contains(name) else {
+            if ignorable.contains(name) {
+                warnings.append("Ignored “\(name)” (\(line)): marked optional and not supported")
+                return nil
+            }
+            throw ConfigError("Unsupported OpenVPN option “\(name)” (\(line))")
+        }
+
+        var args = args
+        switch name {
+        case "dev":
+            guard let dev = args.first, dev.hasPrefix("tun") || dev.hasPrefix("utun") else {
+                throw ConfigError("Only routed tunnels (dev tun) are supported on macOS; this config uses “dev \(args.first ?? "")” (\(line))")
+            }
+            device = dev
+        case "dev-type":
+            guard args.first == "tun" else {
+                throw ConfigError("Only routed tunnels (dev-type tun) are supported on macOS (\(line))")
+            }
+        case "verb":
+            // Above 4 openvpn logs packet and key details, and the log is readable by all.
+            if let level = Int(args.first ?? ""), level > 4 { args = ["4"] }
+        case "auth-retry":
+            if args.first == "interact" {
+                warnings.append("“auth-retry interact” changed to “nointeract” (\(line)): there is no prompt")
+                args = ["nointeract"]
+            }
+        case "http-proxy", "socks-proxy":
+            guard args.count <= 2 else {
+                throw ConfigError("Proxy credentials for “\(name)” are not supported (\(line))")
+            }
+        case "remote":
+            guard let host = args.first else { throw ConfigError("“remote” without a server (\(line))") }
+            remotes.append(Remote(host: host, port: args.count > 1 ? Int(args[1]) : nil,
+                                  proto: args.count > 2 ? args[2] : nil))
+        case "proto":
+            proto = args.first
+        case "port", "rport":
+            port = args.first.flatMap { Int($0) }
+        case "data-ciphers", "ncp-ciphers":
+            dataCiphers = (args.first ?? "").split(separator: ":").map(String.init)
+        case "cipher":
+            if dataCiphers.isEmpty, let cipher = args.first { dataCiphers = [cipher] }
+        case "verify-x509-name":
+            serverName = args.first
+        case "route":
+            if let network = args.first {
+                routes.append(Self.cidr(network: network, netmask: args.count > 1 ? args[1] : nil))
+            }
+        case "route-ipv6":
+            if let network = args.first { routes.append(network) }
+        case "redirect-gateway":
+            redirectGateway = true
+        case "dhcp-option":
+            if args.count >= 2, ["DNS", "DNS6", "DOMAIN", "DOMAIN-SEARCH"].contains(args[0].uppercased()) {
+                dns.append(args[1])
+            }
+        case "dns":
+            if args.count >= 4, args[0] == "server", args[2] == "address" {
+                dns.append(contentsOf: args.dropFirst(3))
+            } else if args.first == "search-domains" {
+                dns.append(contentsOf: args.dropFirst())
+            }
+        default:
+            break
+        }
+        return .option(name: name, args: args)
+    }
+
+    /// Splits one line the way openvpn's `parse_line` does.
+    static func tokenize(_ line: String, lineNumber: Int) throws -> [String] {
+        enum State { case initial, unquoted, doubleQuoted, singleQuoted }
+        var tokens: [String] = []
+        var current = ""
+        var state = State.initial
+        var backslash = false
+
+        func isSpace(_ c: Character) -> Bool { c == " " || c == "\t" || c == "\n" || c == "\u{0B}" || c == "\u{0C}" }
+
+        scan: for c in line {
+            if !backslash, c == "\\", state != .singleQuoted {
+                backslash = true
+                continue
+            }
+            var out: Character?
+            var done = false
+            switch state {
+            case .initial:
+                if !isSpace(c) {
+                    if c == "#" || c == ";" { break scan }
+                    if !backslash, c == "\"" {
+                        state = .doubleQuoted
+                    } else if !backslash, c == "'" {
+                        state = .singleQuoted
+                    } else {
+                        out = c
+                        state = .unquoted
+                    }
+                }
+            case .unquoted:
+                if !backslash, isSpace(c) { done = true } else { out = c }
+            case .doubleQuoted:
+                if !backslash, c == "\"" { done = true } else { out = c }
+            case .singleQuoted:
+                if c == "'" { done = true } else { out = c }
+            }
+            if done {
+                tokens.append(current)
+                current = ""
+                state = .initial
+            }
+            if backslash, let out, !(out == "\\" || out == "\"" || isSpace(out)) {
+                throw ConfigError("Bad backslash (\\) on line \(lineNumber)")
+            }
+            backslash = false
+            if let out {
+                guard !out.isNewline, out.asciiValue.map({ $0 >= 0x20 || $0 == 0x09 }) ?? true else {
+                    throw ConfigError("Control character on line \(lineNumber)")
+                }
+                current.append(out)
+            }
+        }
+        switch state {
+        case .unquoted: tokens.append(current)
+        case .doubleQuoted, .singleQuoted: throw ConfigError("Unclosed quote on line \(lineNumber)")
+        case .initial: break
+        }
+        return tokens
+    }
+
+    // MARK: - Output
+
+    /// The config openvpn actually reads: the kept options and blocks, one token form
+    /// openvpn parses back to exactly the tokens checked here.
+    public func runtimeConfig() throws -> String {
+        var lines = ["# Written by WG Client from a validated .ovpn; do not edit."]
+        try Self.serialize(items, into: &lines)
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    private static func serialize(_ items: [Item], into lines: inout [String]) throws {
+        for item in items {
+            switch item {
+            case let .option(name, args):
+                let line = ([name] + args).map(quote).joined(separator: " ")
+                guard line.utf8.count <= maxLineLength else {
+                    throw ConfigError("The “\(name)” line is too long for openvpn (\(line.utf8.count) characters)")
+                }
+                lines.append(line)
+            case let .block(name, content):
+                lines.append("<\(name)>")
+                lines.append(contentsOf: content)
+                lines.append("</\(name)>")
+            case let .connection(inner):
+                lines.append("<connection>")
+                try serialize(inner, into: &lines)
+                lines.append("</connection>")
+            }
+        }
+    }
+
+    private static let plainCharacters = CharacterSet(charactersIn:
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:/@+=,-[]%!*?^~$&()")
+
+    static func quote(_ token: String) -> String {
+        if !token.isEmpty, token.unicodeScalars.allSatisfy({ plainCharacters.contains($0) }) {
+            return token
+        }
+        let escaped = token.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        return "\"\(escaped)\""
+    }
+
+    /// "10.0.0.0" + "255.255.255.0" → "10.0.0.0/24"; anything unparsable as given.
+    public static func cidr(network: String, netmask: String?) -> String {
+        var address = in_addr()
+        guard inet_pton(AF_INET, network, &address) == 1 else { return network }
+        guard let netmask else { return network + "/32" }
+        var mask = in_addr()
+        guard inet_pton(AF_INET, netmask, &mask) == 1 else { return "\(network) \(netmask)" }
+        let bits = UInt32(bigEndian: mask.s_addr).nonzeroBitCount
+        return "\(network)/\(bits)"
+    }
+}

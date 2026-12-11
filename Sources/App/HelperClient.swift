@@ -8,7 +8,7 @@ enum HelperClientError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .notInstalled:
-            return "The WireGuard helper is not installed or not running."
+            return "The WG Client helper is not installed or not running."
         case .failure(let message):
             return message
         }
@@ -46,8 +46,9 @@ enum HelperClient {
         try request(IPCRequest(cmd: "list"), timeout: 5)
     }
 
+    /// OpenVPN can take up to its connect timeout (20 s), plus stopping a previous tunnel.
     static func up(_ name: String) throws {
-        try request(IPCRequest(cmd: "up", name: name), timeout: 30)
+        try request(IPCRequest(cmd: "up", name: name), timeout: 60)
     }
 
     static func down() throws {
@@ -58,15 +59,16 @@ enum HelperClient {
         try request(IPCRequest(cmd: "status"), timeout: 5)
     }
 
-    static func importTunnel(name: String, config: String) throws {
-        try request(IPCRequest(cmd: "import", name: name, config: config))
+    static func importTunnel(name: String, config: String, kind: TunnelKind) throws {
+        try request(IPCRequest(cmd: "import", name: name, config: config, kind: kind))
     }
 
-    static func getConfig(_ name: String) throws -> String {
-        guard let config = try request(IPCRequest(cmd: "get", name: name)).config else {
+    static func getConfig(_ name: String) throws -> (config: String, kind: TunnelKind) {
+        let response = try request(IPCRequest(cmd: "get", name: name))
+        guard let config = response.config else {
             throw HelperClientError.failure("Helper returned no config for \(name)")
         }
-        return config
+        return (config, response.kind ?? .wireguard)
     }
 
     static func setConfig(_ name: String, config: String) throws {

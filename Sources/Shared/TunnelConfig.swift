@@ -141,7 +141,9 @@ public struct TunnelConfig {
 
     public static func sanitizeName(_ name: String) -> String {
         var base = name
-        if base.lowercased().hasSuffix(".conf") { base = String(base.dropLast(5)) }
+        for ext in [".conf", ".ovpn"] where base.lowercased().hasSuffix(ext) {
+            base = String(base.dropLast(ext.count))
+        }
         let filtered = base.unicodeScalars.filter {
             CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_=+.- ")).contains($0)
         }

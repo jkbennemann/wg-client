@@ -2,7 +2,7 @@ import Foundation
 import Shared
 
 // wireguard-client-helper — privileged launchd daemon.
-// Listens on a unix socket and manages WireGuard tunnels on behalf of the
+// Listens on a unix socket and manages WireGuard and OpenVPN tunnels on behalf of the
 // menu bar app. Requests are only accepted from root or the current console user.
 
 setbuf(stdout, nil)
@@ -11,6 +11,11 @@ signal(SIGPIPE, SIG_IGN)
 guard geteuid() == 0 else {
     FileHandle.standardError.write("wireguard-client-helper must run as root\n".data(using: .utf8)!)
     exit(1)
+}
+
+// Called back by openvpn (route-up / dns-updown): record what it reports, then exit.
+if OpenVPN.isHookInvocation {
+    exit(OpenVPN.runHook())
 }
 
 // Before this run logs anything, so no startup line can land between the trim's read
@@ -94,7 +99,9 @@ func dispatch(_ request: IPCRequest) -> IPCResponse {
 
         case "list":
             let active = engine.activeName
-            let tunnels = TunnelStore.list().map { TunnelInfo(name: $0, isActive: $0 == active) }
+            let tunnels = TunnelStore.list().map {
+                TunnelInfo(name: $0.name, isActive: $0.name == active, kind: $0.kind)
+            }
             return IPCResponse(ok: true, activeTunnel: active,
                                activeNetworks: engine.activeNetworks, tunnels: tunnels,
                                blockOutsideTunnel: HelperSettings.blockOutsideTunnel)
@@ -103,22 +110,24 @@ func dispatch(_ request: IPCRequest) -> IPCResponse {
             guard let name = request.name, let config = request.config else {
                 throw HelperError("import requires name and config")
             }
-            _ = try TunnelConfig.parse(config)
-            try TunnelStore.write(name: name, config: config)
-            log("Imported tunnel \(name)")
+            let kind = request.kind ?? TunnelKind.detect(fileName: name, text: config)
+            try kind.validate(config)
+            try TunnelStore.write(name: name, kind: kind, config: config)
+            log("Imported \(kind.displayName) tunnel \(name)")
             return IPCResponse(ok: true)
 
         case "get":
             guard let name = request.name else { throw HelperError("get requires name") }
-            return IPCResponse(ok: true, config: try TunnelStore.read(name: name))
+            let (config, kind) = try TunnelStore.read(name: name)
+            return IPCResponse(ok: true, config: config, kind: kind)
 
         case "set":
             guard let name = request.name, let config = request.config else {
                 throw HelperError("set requires name and config")
             }
-            guard TunnelStore.exists(name: name) else { throw HelperError("Tunnel \(name) not found") }
-            _ = try TunnelConfig.parse(config)
-            try TunnelStore.write(name: name, config: config)
+            guard let kind = TunnelStore.kind(of: name) else { throw HelperError("Tunnel \(name) not found") }
+            try kind.validate(config)
+            try TunnelStore.write(name: name, kind: kind, config: config)
             log("Updated tunnel \(name)")
             return IPCResponse(ok: true)
 
@@ -140,8 +149,7 @@ func dispatch(_ request: IPCRequest) -> IPCResponse {
 
         case "up":
             guard let name = request.name else { throw HelperError("up requires name") }
-            let config = try TunnelStore.read(name: name)
-            try engine.up(name: name, configText: config)
+            try engine.activate(name: name)
             return IPCResponse(ok: true, activeTunnel: engine.activeName,
                                activeNetworks: engine.activeNetworks)
 

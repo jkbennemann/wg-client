@@ -7,7 +7,7 @@ public enum IPC {
     /// Bumped whenever the helper binary's behavior changes without a wire-protocol
     /// break. The app compares the running helper's reported build against its own
     /// and offers to reinstall on a mismatch, so rebuilds actually take effect.
-    public static let build = "0.0.3"
+    public static let build = "0.0.5"
 }
 
 public struct IPCRequest: Codable {
@@ -17,25 +17,33 @@ public struct IPCRequest: Codable {
     public var config: String?
     /// Value for on/off settings (`setBlockOutsideTunnel`).
     public var enabled: Bool?
+    /// Protocol of the config sent with `import`; nil means the helper detects it.
+    public var kind: TunnelKind?
 
     public init(cmd: String, name: String? = nil, newName: String? = nil, config: String? = nil,
-                enabled: Bool? = nil) {
+                enabled: Bool? = nil, kind: TunnelKind? = nil) {
         self.cmd = cmd
         self.name = name
         self.newName = newName
         self.config = config
         self.enabled = enabled
+        self.kind = kind
     }
 }
 
 public struct TunnelInfo: Codable, Hashable {
     public var name: String
     public var isActive: Bool
+    /// nil from helpers before OpenVPN support, which only knew WireGuard.
+    public var kind: TunnelKind?
 
-    public init(name: String, isActive: Bool) {
+    public init(name: String, isActive: Bool, kind: TunnelKind? = nil) {
         self.name = name
         self.isActive = isActive
+        self.kind = kind
     }
+
+    public var tunnelKind: TunnelKind { kind ?? .wireguard }
 }
 
 public struct PeerStatus: Codable {
@@ -62,12 +70,27 @@ public struct TunnelStatus: Codable {
     public var interfaceName: String?
     public var listenPort: Int?
     public var peers: [PeerStatus]
+    public var kind: TunnelKind?
+    /// OpenVPN: the tunnel addresses the server assigned ("10.8.0.6/24", "fd00::1000/64").
+    public var addresses: [String]?
+    /// OpenVPN: the server it is connected to ("198.51.100.7:1194").
+    public var server: String?
+    /// OpenVPN: whether the server took over the default route (redirect-gateway).
+    public var redirectGateway: Bool?
+    /// OpenVPN: DNS servers and search domains in use.
+    public var dns: [String]?
+    /// OpenVPN: bytes through the tunnel, and when it connected (seconds since 1970).
+    public var rxBytes: UInt64?
+    public var txBytes: UInt64?
+    public var connectedSince: Double?
 
-    public init(name: String, interfaceName: String? = nil, listenPort: Int? = nil, peers: [PeerStatus] = []) {
+    public init(name: String, interfaceName: String? = nil, listenPort: Int? = nil, peers: [PeerStatus] = [],
+                kind: TunnelKind? = nil) {
         self.name = name
         self.interfaceName = interfaceName
         self.listenPort = listenPort
         self.peers = peers
+        self.kind = kind
     }
 }
 
@@ -81,6 +104,8 @@ public struct IPCResponse: Codable {
     public var tunnels: [TunnelInfo]?
     public var status: TunnelStatus?
     public var config: String?
+    /// Protocol of `config` (`get`).
+    public var kind: TunnelKind?
     public var log: String?
     /// Whether traffic that would bypass an active full tunnel is blocked (helper setting).
     public var blockOutsideTunnel: Bool?
@@ -88,7 +113,7 @@ public struct IPCResponse: Codable {
     public init(ok: Bool, error: String? = nil, version: Int? = nil, build: String? = nil,
                 activeTunnel: String? = nil, activeNetworks: [String]? = nil,
                 tunnels: [TunnelInfo]? = nil, status: TunnelStatus? = nil, config: String? = nil,
-                log: String? = nil, blockOutsideTunnel: Bool? = nil) {
+                kind: TunnelKind? = nil, log: String? = nil, blockOutsideTunnel: Bool? = nil) {
         self.ok = ok
         self.error = error
         self.version = version
@@ -98,6 +123,7 @@ public struct IPCResponse: Codable {
         self.tunnels = tunnels
         self.status = status
         self.config = config
+        self.kind = kind
         self.log = log
         self.blockOutsideTunnel = blockOutsideTunnel
     }

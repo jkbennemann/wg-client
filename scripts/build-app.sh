@@ -1,7 +1,7 @@
 #!/bin/bash
 # Builds the WG Client.app bundle into dist/.
-# Requires: Xcode Command Line Tools. Go is only needed if wireguard-go
-# is not already available via Homebrew or a previous build.
+# Requires: Xcode Command Line Tools and Go. wireguard-go and openvpn are built
+# from pinned sources on the first run (a few minutes), then reused while current.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -10,33 +10,14 @@ cd "$REPO_ROOT"
 DIST="$REPO_ROOT/dist"
 DEPS="$DIST/deps"
 APP="$DIST/WG Client.app"
-WGGO_VERSION="master"
 
 mkdir -p "$DEPS"
 
-# --- 1. Obtain wireguard-go -------------------------------------------------
-if [ ! -x "$DEPS/wireguard-go" ]; then
-    if command -v wireguard-go >/dev/null 2>&1; then
-        echo "==> Using wireguard-go from $(command -v wireguard-go)"
-        cp "$(command -v wireguard-go)" "$DEPS/wireguard-go"
-    elif [ -x "/opt/homebrew/bin/wireguard-go" ]; then
-        echo "==> Using wireguard-go from /opt/homebrew/bin"
-        cp /opt/homebrew/bin/wireguard-go "$DEPS/wireguard-go"
-    else
-        if ! command -v go >/dev/null 2>&1; then
-            echo "error: wireguard-go not found and Go is not installed." >&2
-            echo "Install one of them first:  brew install wireguard-go   or   brew install go" >&2
-            exit 1
-        fi
-        echo "==> Building wireguard-go from source ($WGGO_VERSION)"
-        SRC="$REPO_ROOT/.build/wireguard-go-src"
-        if [ ! -d "$SRC" ]; then
-            git clone --depth 1 --branch "$WGGO_VERSION" https://git.zx2c4.com/wireguard-go "$SRC"
-        fi
-        (cd "$SRC" && go build -trimpath -ldflags "-s -w" -o "$DEPS/wireguard-go" .)
-    fi
-    chmod 755 "$DEPS/wireguard-go"
-fi
+# --- 1. Bundled programs -----------------------------------------------------
+# Both scripts pin their sources and toolchains and skip the build when the binary in
+# dist/deps already matches; bumping a pin there is how a security update gets in.
+"$REPO_ROOT/scripts/build-wireguard-go.sh"
+"$REPO_ROOT/scripts/build-openvpn.sh"
 
 # --- 2. Build Swift targets -------------------------------------------------
 echo "==> Building Swift targets (release)"
@@ -52,6 +33,8 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN/WireGuardClient" "$APP/Contents/MacOS/WireGuardClient"
 cp "$BIN/wireguard-client-helper" "$APP/Contents/Resources/"
 cp "$DEPS/wireguard-go" "$APP/Contents/Resources/"
+cp "$DEPS/openvpn" "$APP/Contents/Resources/"
+cp -R "$DEPS/licenses" "$APP/Contents/Resources/licenses"
 cp "$REPO_ROOT/Resources/install-helper.sh" "$APP/Contents/Resources/"
 cp "$REPO_ROOT/Resources/uninstall-helper.sh" "$APP/Contents/Resources/"
 cp "$REPO_ROOT/Resources/com.github.jkbennemann.wg-client.helper.plist" "$APP/Contents/Resources/"
@@ -81,6 +64,7 @@ echo "==> Codesigning (identity: $IDENTITY)"
 for bin in \
     "$APP/Contents/Resources/wireguard-client-helper" \
     "$APP/Contents/Resources/wireguard-go" \
+    "$APP/Contents/Resources/openvpn" \
     "$APP/Contents/MacOS/WireGuardClient" \
     "$APP"; do
     codesign --force --options runtime $TS_FLAG --sign "$IDENTITY" "$bin"

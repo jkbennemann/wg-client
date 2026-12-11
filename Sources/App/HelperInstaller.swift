@@ -25,14 +25,15 @@ enum HelperInstaller {
         let script = resources + "/install-helper.sh"
         let helper = resources + "/wireguard-client-helper"
         let wireguardGo = resources + "/wireguard-go"
+        let openvpn = resources + "/openvpn"
         let plist = resources + "/com.github.jkbennemann.wg-client.helper.plist"
 
         let fm = FileManager.default
-        for path in [script, helper, wireguardGo, plist] where !fm.fileExists(atPath: path) {
+        for path in [script, helper, wireguardGo, plist, openvpn] where !fm.fileExists(atPath: path) {
             throw HelperInstallerError.missingResources
         }
 
-        let shellCommand = "/bin/sh " + [script, helper, wireguardGo, plist].map(shellQuote).joined(separator: " ")
+        let shellCommand = "/bin/sh " + [script, helper, wireguardGo, plist, openvpn].map(shellQuote).joined(separator: " ")
         let appleScript = "do shell script \"\(escapeForAppleScript(shellCommand))\" with administrator privileges"
 
         let process = Process()
