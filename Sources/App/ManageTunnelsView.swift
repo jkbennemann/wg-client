@@ -226,7 +226,8 @@ struct ManageTunnelsView: View {
                         row("Endpoint", endpoint)
                     }
                     if let keepalive = peer.persistentKeepalive {
-                        row("Keepalive", "every \(keepalive) seconds")
+                        // PersistentKeepalive = 0 is WireGuard's way of writing "off".
+                        row("Keepalive", keepalive > 0 ? "every \(keepalive) seconds" : "Off")
                     }
                     // Mixed into the handshake, a preshared key keeps recorded traffic secret
                     // even if a quantum computer later breaks the Curve25519 key exchange.
