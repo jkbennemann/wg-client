@@ -1,6 +1,6 @@
 cask "wg-client" do
-  version "0.0.5"
-  sha256 "af30cc554b2aec0e787d80830d719008c70055a49985323f9619e5a389440218"
+  version "0.0.6"
+  sha256 "e901ee9c529ad74c564b7836d1a1d9ac1f4f62a6220be4918f91065c4de2924f"
 
   url "https://github.com/jkbennemann/wg-client/releases/download/v#{version}/WG-Client-#{version}.zip"
   name "WG Client"
