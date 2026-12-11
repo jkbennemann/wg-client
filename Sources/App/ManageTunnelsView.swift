@@ -251,7 +251,13 @@ struct ManageTunnelsView: View {
                     } else if !state.activeNetworks.isEmpty {
                         row("Routes", state.activeNetworks.joined(separator: ", "))
                     }
-                    if let dns = live.dns, !dns.isEmpty { row("DNS", dns.joined(separator: ", ")) }
+                    if let dns = live.dns, !dns.isEmpty {
+                        if let domains = live.dnsMatchDomains, !domains.isEmpty {
+                            row("DNS", dns.joined(separator: ", ") + "\nonly for " + domains.joined(separator: ", "))
+                        } else {
+                            row("DNS", dns.joined(separator: ", "))
+                        }
+                    }
                     if let rx = live.rxBytes, let tx = live.txBytes {
                         row("Transfer", "\(formatBytes(rx)) received, \(formatBytes(tx)) sent")
                     }

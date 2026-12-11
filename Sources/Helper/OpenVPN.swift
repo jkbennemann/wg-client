@@ -187,36 +187,66 @@ enum OpenVPN {
                           server: server)
     }
 
-    /// DNS servers and search domains from the last dns-up, in the `DNS =` form DNSManager
-    /// takes (addresses and names mixed). nil if openvpn reported no DNS.
-    static func readDNS() -> [String]? {
-        guard let vars = read(dnsPath) else { return nil }
-        // Servers by priority (dns_server_<n>_address_<m>); the first one with addresses wins,
-        // as macOS has one resolver list per service.
-        var servers: [String] = []
-        let serverIndexes = Set(vars.keys.compactMap { key -> Int? in
-            guard key.hasPrefix("dns_server_"), key.contains("_address_") else { return nil }
+    /// DNS openvpn was given, as its dns-up hook reported it.
+    struct DNSSettings: Equatable {
+        var servers: [String]
+        var searchDomains: [String]
+        /// The server's `resolve-domains`: only lookups in these go to `servers` (split DNS).
+        /// Empty: all lookups do, like a WireGuard `DNS =` line.
+        var matchDomains: [String]
+
+        var isSplit: Bool { !matchDomains.isEmpty }
+
+        /// The `DNS =`-style entries for `DNSManager`: servers and search domains, or in
+        /// split mode only the search domains (the servers go to `SupplementalDNS`).
+        var entries: [String] { isSplit ? searchDomains : servers + searchDomains }
+
+        var resolver: SupplementalDNS.Resolver? {
+            isSplit ? SupplementalDNS.Resolver(servers: servers, matchDomains: matchDomains) : nil
+        }
+    }
+
+    /// The DNS from the last dns-up; nil if openvpn reported none macOS can use.
+    static func readDNS() -> DNSSettings? {
+        read(dnsPath).flatMap(dnsSettings)
+    }
+
+    /// Picks the DNS server profile to use from the dns-up variables
+    /// (`dns_server_<n>_address_<m>`, `dns_server_<n>_resolve_domain_<m>`,
+    /// `dns_search_domain_<n>`, …; dns.c in the OpenVPN sources). macOS takes one resolver
+    /// per scope, so the first profile, in openvpn's priority order, that it can use as plain
+    /// DNS wins, as in OpenVPN's own macOS script: skipped are DNS over TLS or HTTPS,
+    /// required DNSSEC (which macOS would not enforce) and ports other than 53 (which a
+    /// resolver configuration cannot name per address).
+    static func dnsSettings(from vars: [String: String]) -> DNSSettings? {
+        let indexes = Set(vars.keys.compactMap { key -> Int? in
+            guard key.hasPrefix("dns_server_") else { return nil }
             return Int(key.dropFirst("dns_server_".count).prefix { $0.isNumber })
         }).sorted()
-        for n in serverIndexes {
-            for m in 1... {
-                guard let address = vars["dns_server_\(n)_address_\(m)"] else { break }
-                if isIPAddress(address) { servers.append(address) }
-            }
-            if !servers.isEmpty { break }
-        }
-        var domains: [String] = []
+        var searchDomains: [String] = []
         for index in 1... {
             guard let domain = vars["dns_search_domain_\(index)"] else { break }
-            if isDomain(domain) { domains.append(domain) }
+            if isDomain(domain), !searchDomains.contains(domain) { searchDomains.append(domain) }
         }
-        // Split DNS (resolve-domains): macOS would want a supplemental resolver here; until
-        // then the domains are searched and the server answers everything, as with DNS = in
-        // a WireGuard config.
-        for key in vars.keys.sorted() where key.contains("_resolve_domain_") {
-            if let domain = vars[key], isDomain(domain), !domains.contains(domain) { domains.append(domain) }
+        for n in indexes {
+            if let transport = vars["dns_server_\(n)_transport"], transport.lowercased() != "plain" { continue }
+            if vars["dns_server_\(n)_dnssec"] == "yes" { continue }
+            var servers: [String] = []
+            var standardPorts = true
+            for m in 1... {
+                guard let address = vars["dns_server_\(n)_address_\(m)"] else { break }
+                if let port = vars["dns_server_\(n)_port_\(m)"], port != "53" { standardPorts = false }
+                if isIPAddress(address) { servers.append(address) }
+            }
+            guard standardPorts, !servers.isEmpty else { continue }
+            var matchDomains: [String] = []
+            for m in 1... {
+                guard let domain = vars["dns_server_\(n)_resolve_domain_\(m)"] else { break }
+                if isDomain(domain), !matchDomains.contains(domain) { matchDomains.append(domain) }
+            }
+            return DNSSettings(servers: servers, searchDomains: searchDomains, matchDomains: matchDomains)
         }
-        return servers.isEmpty ? nil : servers + domains
+        return nil
     }
 
     /// Bytes received and sent through the tunnel, from openvpn's `--status` file.

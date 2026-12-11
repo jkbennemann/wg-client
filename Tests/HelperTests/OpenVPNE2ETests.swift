@@ -156,6 +156,24 @@ final class OpenVPNE2ETests: XCTestCase {
         XCTAssertEqual(reported, .needs(CredentialRequest(username: true, password: true)))
     }
 
+    func testPushedSplitDNSReachesTheHook() throws {
+        // The test server pushes `dns server 1 … resolve-domains`; what openvpn's dns-up hook
+        // gets must come out as split DNS.
+        let up = try connect(config(extra: "auth-user-pass"),
+                             given: TunnelCredentials(username: "alice", password: #"correct "horse" \ battery"#))
+        let envPath = up.runDir + "/dns-up.env"
+        for _ in 0..<200 where !FileManager.default.fileExists(atPath: envPath) { usleep(10_000) }
+        let text = try String(contentsOfFile: envPath, encoding: .utf8)
+        var vars: [String: String] = [:]
+        for line in text.split(separator: "\n") {
+            let parts = line.split(separator: "=", maxSplits: 1).map(String.init)
+            if parts.count == 2 { vars[parts[0]] = parts[1] }
+        }
+        let settings = try XCTUnwrap(OpenVPN.dnsSettings(from: vars))
+        XCTAssertEqual(settings.resolver, .init(servers: ["10.99.0.53"], matchDomains: ["corp.e2e.test", "lab.e2e.test"]))
+        XCTAssertEqual(settings.searchDomains, ["corp.e2e.test"])
+    }
+
     // MARK: - Driving openvpn like the helper does
 
     private struct Running {

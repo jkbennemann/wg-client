@@ -281,6 +281,13 @@ tunnel is disconnected (with a line in the log) instead of waiting.
 
 DNS servers and search domains the server pushes (`dhcp-option DNS`/`DOMAIN` or
 `dns`) are applied like a WireGuard `DNS =` line and kept across network changes.
+When the server limits its DNS server to some domains (`dns server N resolve-domains
+…`), that is applied as split DNS: a supplemental resolver (an entity of the helper's
+own in the SystemConfiguration dynamic store, like OpenVPN's own macOS script uses)
+sends only lookups in those domains to the VPN's server, everything else stays with
+your network's resolvers, and the pushed search domains are added to your network's.
+Of several `dns server` entries the first macOS can use as plain DNS is taken (not DNS
+over TLS/HTTPS, required DNSSEC or a port other than 53).
 Connecting waits up to 20 s for the server; the log (**View Log**) has OpenVPN's
 own output. A switch from or to an OpenVPN tunnel stops the old tunnel first
 instead of handing over.
@@ -420,7 +427,7 @@ list optimistically before the helper round-trip completes.
   old address are not reset; they hang until the app times them out.
 - No on-demand activation.
 - OpenVPN: **Block Traffic Outside the Tunnel** only applies to WireGuard tunnels.
-  Split DNS (`dns server … resolve-domains`) is applied as ordinary DNS: the
-  server's resolver answers all lookups, not just those domains. Smart cards and
+  Only one `dns server` entry is used, so a server that sends different domains to
+  different DNS servers gets the first usable one for its domains. Smart cards and
   hardware tokens (PKCS#11), `management-external-key` and proxy credentials are not
   supported, and passwords are limited to 127 characters (OpenVPN's own limit).

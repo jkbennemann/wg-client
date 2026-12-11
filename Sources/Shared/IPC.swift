@@ -82,6 +82,8 @@ public struct TunnelStatus: Codable {
     public var redirectGateway: Bool?
     /// OpenVPN: DNS servers and search domains in use.
     public var dns: [String]?
+    /// OpenVPN split DNS: the only domains the servers in `dns` answer for.
+    public var dnsMatchDomains: [String]?
     /// OpenVPN: bytes through the tunnel, and when it connected (seconds since 1970).
     public var rxBytes: UInt64?
     public var txBytes: UInt64?

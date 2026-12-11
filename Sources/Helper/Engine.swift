@@ -27,6 +27,10 @@ final class Engine {
         /// reset when the tunnel goes. nil in state from older helpers; OpenVPN's are in
         /// `openvpn.addresses`.
         var addresses: [String]?
+        /// OpenVPN split DNS: the supplemental resolver for the server's `resolve-domains`
+        /// (`dns` then holds only search domains). Re-applied after network changes and
+        /// removed on teardown; nil without split DNS and in state from older helpers.
+        var splitDNS: SupplementalDNS.Resolver?
 
         var tunnelKind: TunnelKind { kind ?? .wireguard }
     }
@@ -89,6 +93,8 @@ final class Engine {
         guard let state = activeState else {
             // Rules left by a helper that died mid-teardown would block the physical network.
             PacketFilter.clear()
+            // Likewise a split DNS resolver (its key is the helper's own).
+            SupplementalDNS.remove()
             return
         }
         if kill(state.pid, 0) != 0 {
@@ -410,16 +416,30 @@ final class Engine {
         // so the copy with the keys can go.
         try? FileManager.default.removeItem(atPath: OpenVPN.configPath)
 
-        let dns = OpenVPN.readDNS() ?? []
+        // With resolve-domains only those domains go to the tunnel's DNS servers (a
+        // supplemental resolver) and its search domains are added to the network's;
+        // without, its servers answer everything, like a WireGuard DNS = line.
+        let dnsSettings = OpenVPN.readDNS()
+        let dns = dnsSettings?.entries ?? []
+        let splitDNS = dnsSettings?.resolver
         var dnsBackup: DNSManager.Backup?
+        if let splitDNS {
+            do {
+                try SupplementalDNS.apply(splitDNS)
+                log("Split DNS: " + splitDNS.servers.joined(separator: ", ") + " for "
+                    + splitDNS.matchDomains.joined(separator: ", "))
+            } catch {
+                log("Warning: could not set split DNS: \(error.localizedDescription)")
+            }
+        }
         if !dns.isEmpty {
             do {
-                dnsBackup = try DNSManager.apply(dns, backup: nil).backup
+                dnsBackup = try DNSManager.apply(dns, backup: nil, searchOnly: splitDNS != nil).backup
             } catch {
                 log("Warning: could not set DNS: \(error.localizedDescription)")
             }
-            _ = phase("apply DNS", since: lastStamp)
         }
+        if dnsSettings != nil { _ = phase("apply DNS", since: lastStamp) }
 
         let state = ActiveState(
             name: name,
@@ -433,7 +453,8 @@ final class Engine {
             kind: .openvpn,
             openvpn: OpenVPNSession(addresses: connection.addresses, server: connection.server,
                                     redirectGateway: connection.redirectGateway,
-                                    connectedSince: Date().timeIntervalSince1970)
+                                    connectedSince: Date().timeIntervalSince1970),
+            splitDNS: splitDNS
         )
         save(state)
         child = process
@@ -509,8 +530,8 @@ final class Engine {
             state.openvpn?.server = connection.server
             state.openvpn?.redirectGateway = connection.redirectGateway
         }
-        if let dns = OpenVPN.readDNS() {
-            state.dns = dns
+        if let settings = OpenVPN.readDNS() {
+            refreshOpenVPNDNS(&state, settings)
         }
     }
 
@@ -524,6 +545,20 @@ final class Engine {
             addresses += StaleConnections.addresses(onInterface: state.iface)
         }
         return addresses
+    }
+
+    /// A reconnect may bring other DNS, even switch between split and full DNS: what the
+    /// previous mode set and the new one doesn't is taken back here; `reapplyDNS` sets the rest.
+    private func refreshOpenVPNDNS(_ state: inout ActiveState, _ settings: OpenVPN.DNSSettings) {
+        if state.splitDNS != nil, settings.resolver == nil {
+            SupplementalDNS.remove()
+        }
+        if settings.entries.isEmpty, let backup = state.dnsBackup {
+            DNSManager.restore(backup)
+            state.dnsBackup = nil
+        }
+        state.dns = settings.entries
+        state.splitDNS = settings.resolver
     }
 
     private func terminateProcess(pid: Int32, grace: TimeInterval = 2) {
@@ -593,10 +628,20 @@ final class Engine {
     }
 
     private func reapplyDNS(_ state: inout ActiveState) {
+        if let resolver = state.splitDNS {
+            do {
+                if try SupplementalDNS.apply(resolver) {
+                    log("Network changed: re-applied split DNS for " + resolver.matchDomains.joined(separator: ", "))
+                }
+            } catch {
+                log("Warning: could not re-apply split DNS: \(error.localizedDescription)")
+            }
+        }
         let dns = state.dns ?? []
         if !dns.isEmpty {
             do {
-                let (backup, written) = try DNSManager.apply(dns, backup: state.dnsBackup)
+                let (backup, written) = try DNSManager.apply(dns, backup: state.dnsBackup,
+                                                             searchOnly: state.splitDNS != nil)
                 state.dnsBackup = backup
                 if !written.isEmpty {
                     log("Network changed: re-applied tunnel DNS to " + written.joined(separator: ", "))
@@ -731,7 +776,8 @@ final class Engine {
             status.server = state.openvpn?.server
             status.redirectGateway = state.openvpn?.redirectGateway
             status.connectedSince = state.openvpn?.connectedSince
-            status.dns = state.dns
+            status.dns = (state.splitDNS?.servers ?? []) + (state.dns ?? [])
+            status.dnsMatchDomains = state.splitDNS?.matchDomains
             if let traffic = OpenVPN.readTraffic() {
                 status.rxBytes = traffic.rx
                 status.txBytes = traffic.tx
@@ -750,6 +796,7 @@ final class Engine {
         if let dnsBackup = state.dnsBackup {
             DNSManager.restore(dnsBackup)
         }
+        SupplementalDNS.remove()
         // Before the tunnel's routes vanish: from then on the physical network carries all
         // traffic, and the rules would block it.
         var bypass = state.bypass ?? BypassState()
